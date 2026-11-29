@@ -933,8 +933,12 @@ class Arbiter:
         required(resource)
         with self.transaction():
             self.db.execute('DELETE FROM resource_waits WHERE resource=?',(resource,))
-            self.db.execute('UPDATE executions SET wait_reason=NULL WHERE state=\'queued\' '
-                'AND grant_id IN (SELECT id FROM grants WHERE resource=?)',(resource,))
+            # Another model may fit on this resource while this one still
+            # waits for memory. Its own capacity observation clears that note.
+            self.db.execute("UPDATE executions SET wait_reason=NULL WHERE state='queued' "
+                'AND wait_reason NOT LIKE ? '
+                'AND grant_id IN (SELECT id FROM grants WHERE resource=?)',
+                (self.MEMORY_WAIT + '%', resource))
 
     def uncertain(self, execution_id):
         """Transport loss is not proof that backend compute ended."""

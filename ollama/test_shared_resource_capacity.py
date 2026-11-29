@@ -369,6 +369,15 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             journal.memory_wait('gpu','qwen',100,None,['q'])
 
+    async def test_resource_availability_preserves_model_memory_wait(self):
+        call=self.queued_call()
+        journal=self.runtime.queue.supervisor.journal
+        journal.memory_wait('gpu','qwen',100)
+        journal.capacity_available('gpu')
+        self.assertIn('needs 100 MB',self.wait_reason(call))
+        journal.memory_wait('gpu','qwen',None)
+        self.assertIsNone(self.wait_reason(call))
+
     async def test_a_deferral_reason_is_not_overwritten_by_the_memory_note(self):
         call=self.queued_call()
         journal=self.runtime.queue.supervisor.journal

@@ -84,13 +84,16 @@ class QueueSettings:
                     not isinstance(document['models'], dict) or
                     not isinstance(reservations, dict)):
                 raise ValueError('exact model and reservation maps required')
-            return cls(Path(document['journal']), document['models'],
+            settings = cls(Path(document['journal']), document['models'],
                        stint_policy=StintPolicy(**policy),
                        reservation_mb=reservations, source_path=resolved,
                        source_sha256=hashlib.sha256(raw).hexdigest(),
                        shared_queue_wait_s=document.get('shared_queue_wait_s'),
                        shared_queue_enabled=document.get('shared_queue_enabled', False),
                        binding_required=binding_required)
+            if reservations and set(reservations) not in (set(settings.models), set(settings.binding_required)):
+                raise ValueError('Reservation map must cover all models or exactly the binding-required models')
+            return settings
         except (OSError, UnicodeError, TypeError, ValueError):
             # Do not quote a malformed file's contents into operational logs.
             raise ValueError('Invalid queue startup configuration') from None
@@ -113,8 +116,6 @@ class QueueSettings:
             raise ValueError('Binding restrictions require unique configured model names')
         object.__setattr__(self, 'binding_required', tuple(self.binding_required))
         reservations = dict(self.reservation_mb)
-        if reservations and set(reservations) not in (set(models), set(self.binding_required)):
-            raise ValueError('Reservation map must cover all models or exactly the binding-required models')
         pair = self.stint_policy.parallel_models
         if pair and (not self.shared_queue_enabled or not set(pair) <= set(reservations)
                      or not set(pair) <= set(models) or models[pair[0]] != models[pair[1]]):
