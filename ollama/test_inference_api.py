@@ -41,8 +41,9 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
                 raise ValueError('model must match grant')
             return parsed.model_dump()
 
+        self.binding_required = set()
         self.app = FastAPI()
-        self.app.include_router(build_router(self.s, resolve, validate))
+        self.app.include_router(build_router(self.s, resolve, validate, binding_required=self.binding_required))
         self.app.add_middleware(server.SamcloudAuthMiddleware,
                                 verify_url='https://not-called.invalid', required_scope='services')
         self.auth = patch.object(server, 'AUTH_ENABLED', True)
@@ -91,6 +92,26 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         denied = await self.client.get('/v1/inference/capabilities', headers={'Authorization': ''})
         self.assertEqual(denied.status_code, 401)
         self.assertEqual(self.entered, [])
+
+    async def test_restricted_offering_requires_a_binding_for_that_model(self):
+        self.binding_required.add('qwen')
+        path = '/v1/inference/grants'
+        payload = dict(model='qwen', key='restricted')
+        denied = await self.client.post(path, json=payload)
+        self.assertEqual(denied.status_code, 403)
+        identity = {'username': 'runtime', 'owner_id': 'user:100', 'valid': True}
+        policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['other'])
+        policy_file = Path(self.temp.name) / 'test-binding.json'
+        headers = {'X-Samcloud-Inference-Binding': 'test-binding'}
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            policy_file.write_text(json.dumps(policy))
+            denied = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(denied.status_code, 403)
+            policy_file.write_text(json.dumps(dict(policy, models=['qwen'])))
+            allowed = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(allowed.status_code, 202)
+            self.assertEqual(allowed.json()['owner'], 'eval-one')
 
     async def test_scoped_runtime_attribution_and_retirement(self):
         policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['qwen'])

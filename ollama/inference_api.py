@@ -54,7 +54,7 @@ def public_call(row):
     return result
 
 
-def build_router(supervisor, resolve_model, validate_call):
+def build_router(supervisor, resolve_model, validate_call, *, binding_required=()):
     """resolve_model(model)->(resource, canonical_model); validation is local.
 
     Neither callback may perform inference. Model loading belongs after admission.
@@ -97,7 +97,7 @@ def build_router(supervisor, resolve_model, validate_call):
         identity = owner(request)
         resource, model = invoke(resolve_model, body.model)
         binding = getattr(request.state, 'inference_binding', None)
-        if binding and model not in binding['models']:
+        if (binding and model not in binding['models']) or (binding is None and model in binding_required):
             raise HTTPException(403, 'Model outside inference binding')
         attribution = {k: binding[k] for k in ('issuer', 'subject_id', 'binding')} if binding else None
         grant = invoke(lambda: supervisor.journal.submit(identity, body.key, resource, model,

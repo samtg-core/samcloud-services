@@ -84,10 +84,13 @@ class StreamCapture:
 
 
 class GatewayQueue:
-    def __init__(self, path, service, models, permitted, *, stint_policy=None):
+    def __init__(self, path, service, models, permitted, *, stint_policy=None, binding_required=()):
         """models is trusted exact-name -> resource configuration, never a client field."""
         self.service = service
         self.models = dict(models)
+        self.binding_required = frozenset(binding_required)
+        if not self.binding_required <= self.models.keys():
+            raise ValueError("Binding restrictions require configured model names")
         self.providers = {}
         self.held_claims = {}
         self.input_handoff = asyncio.Lock()
@@ -119,7 +122,8 @@ class GatewayQueue:
         return body
 
     def router(self):
-        return build_router(self.supervisor, self.resolve, self.validate_call)
+        return build_router(self.supervisor, self.resolve, self.validate_call,
+                            binding_required=self.binding_required)
 
     def bind_provider(self, model, provider):
         """Trusted startup only; every native/compatibility route still queues."""
@@ -233,6 +237,8 @@ class GatewayQueue:
     def enqueue_compat(self, operation, req, request):
         identity = owner(request)
         resource, model = self.resolve(req.model)
+        if model in self.binding_required:
+            raise HTTPException(403, "Model requires durable inference binding")
         key = self.request_key(request)
         if operation == "chat" and model not in self.providers and req.reasoning_problem():
             raise HTTPException(422, "Invalid reasoning request")
@@ -274,6 +280,8 @@ class GatewayQueue:
             raise HTTPException(400,{'error':'unknown_transcription_model',
                                     'message':'Unknown transcription model'})
         resource, canonical = self.resolve(match[0])
+        if canonical in self.binding_required:
+            raise HTTPException(403, "Model requires durable inference binding")
         try:
             staged = await self.inputs.capture(upload)
         except InputTooLarge:

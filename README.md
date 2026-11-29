@@ -507,3 +507,14 @@ throughput and host-health benchmarks are separate.
 Current queue/native deployments may run pinned source ahead of this repository
 main. Record their exact revisions in the deployment configuration; installing
 this harness does not upgrade a serving gateway or prove rail availability.
+
+### Binding-required evaluation offerings
+
+A staged durable inference queue can list exact configured model names in
+its optional `binding_required` array. Native admission for those models
+requires a provider-verified inference binding that allows the requested
+model. The compatibility chat, completion, model-control and transcription
+queue paths refuse binding-required models. For isolated evaluations,
+configure distinct offering names and distinct service-owned cache paths
+and assign one offering to each eval binding. Keep eval-only aliases out of
+the ordinary discovery catalog when staging the deployment.

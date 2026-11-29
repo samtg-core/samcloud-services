@@ -38,6 +38,7 @@ class QueueSettings:
     source_sha256: str | None = None
     shared_queue_wait_s: int | None = None
     shared_queue_enabled: bool = False
+    binding_required: tuple[str, ...] = ()
 
     @property
     def shared_queue(self):
@@ -69,7 +70,7 @@ class QueueSettings:
                 raise ValueError('queue configuration must be a regular file')
             raw = resolved.read_bytes()
             document = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
-            fields = {'journal', 'models', 'reservation_mb', 'stint_policy', 'shared_queue_wait_s', 'shared_queue_enabled'}
+            fields = {'journal', 'models', 'reservation_mb', 'stint_policy', 'shared_queue_wait_s', 'shared_queue_enabled', 'binding_required'}
             if (not isinstance(document, dict) or not {'journal','models'} <= set(document)
                     or set(document) - fields):
                 raise ValueError('queue configuration requires journal and models, with optional sizing and scheduling policy')
@@ -88,7 +89,8 @@ class QueueSettings:
                        reservation_mb=reservations, source_path=resolved,
                        source_sha256=hashlib.sha256(raw).hexdigest(),
                        shared_queue_wait_s=document.get('shared_queue_wait_s'),
-                       shared_queue_enabled=document.get('shared_queue_enabled', False))
+                       shared_queue_enabled=document.get('shared_queue_enabled', False),
+                       binding_required=document.get('binding_required', ()))
         except (OSError, UnicodeError, TypeError, ValueError):
             # Do not quote a malformed file's contents into operational logs.
             raise ValueError('Invalid queue startup configuration') from None
@@ -105,6 +107,11 @@ class QueueSettings:
             raise ValueError('explicit scheduling policy is required')
         if type(self.shared_queue_enabled) is not bool:
             raise ValueError('shared_queue_enabled must be a boolean')
+        if (not isinstance(self.binding_required, (tuple, list))
+                or any(not isinstance(model, str) or model not in models for model in self.binding_required)
+                or len(set(self.binding_required)) != len(self.binding_required)):
+            raise ValueError('Binding restrictions require unique configured model names')
+        object.__setattr__(self, 'binding_required', tuple(self.binding_required))
         reservations = dict(self.reservation_mb)
         pair = self.stint_policy.parallel_models
         if pair and (not self.shared_queue_enabled or not set(pair) <= set(reservations)
@@ -362,7 +369,8 @@ class QueueRuntime:
                 wait=settings.shared_queue)
         capacity = CapacityEvents(set(settings.models.values()))
         queue = GatewayQueue(settings.journal, service, settings.models,
-                             capacity.permitted, stint_policy=settings.stint_policy)
+                             capacity.permitted, stint_policy=settings.stint_policy,
+                             binding_required=settings.binding_required)
         try:
             service.app.include_router(queue.router())
         except BaseException:

@@ -68,6 +68,14 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
         self.dispatch = patch.object(server, 'inference_dispatcher', self.queue)
         self.dispatch.start()
 
+    async def test_binding_required_offering_cannot_use_compatibility_queue(self):
+        self.queue.binding_required = frozenset({'qwen'})
+        for operation in ('chat', 'completion', 'model_load', 'model_unload'):
+            with self.subTest(operation=operation), self.assertRaises(server.HTTPException) as denied:
+                self.queue.enqueue_compat(operation, server.ChatRequest(model='qwen', messages=[]), self.request())
+            self.assertEqual(denied.exception.status_code, 403)
+        self.assertEqual(self.backend.entered, [])
+
     async def asyncTearDown(self):
         self.backend.gate.set()
         await asyncio.gather(*list(self.queue.supervisor.workers.values()))
