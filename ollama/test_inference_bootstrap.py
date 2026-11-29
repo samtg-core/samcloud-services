@@ -321,6 +321,27 @@ class ColdCapacityTests(unittest.TestCase):
         self.assertEqual(result['state'],'unavailable')
         self.assertEqual(result['reason'],'physical_capacity')
 
+    def test_opted_in_locked_envelope_preserves_registry_and_wired_limits(self):
+        physical = {'memory_available_mb': 22149, 'memory_total_mb': 36864}
+        registry = {'id': 'gpu', 'allocation_mode': 'shared',
+                    'available_memory_mb': 36864, 'leases': []}
+        locked = {'wired_limit_bytes': 35020 * 2**20, 'kernel_wired_bytes': 3289 * 2**20,
+                  'device_inuse_bytes': 545 * 2**20}
+
+        def decide(locked_memory, inventory=registry):
+            return cold_capacity('gpu', 30720, physical=physical, registry=inventory,
+                                 work_permitted=True, locked_memory=locked_memory)
+
+        self.assertEqual(decide(None)['reason'], 'physical_capacity')
+        self.assertEqual(decide(locked)['state'], 'available')
+        self.assertEqual(decide(locked, registry | {'available_memory_mb': 30719})['reason'],
+                         'registry_capacity')
+        self.assertEqual(decide(locked | {'wired_limit_bytes': 30719 * 2**20})['reason'],
+                         'physical_capacity')
+        self.assertEqual(decide(locked | {'device_inuse_bytes': 3000 * 2**20})['reason'],
+                         'physical_capacity')
+        self.assertEqual(decide(locked | {'device_inuse_bytes': None})['state'], 'unknown')
+
     def test_exclusive_owner_and_foreign_or_partial_resource_never_permit(self):
         base = {'id':'gpu','allocation_mode':'shared','available_memory_mb':10000,'leases':[]}
         for changes, reason in (({'id':'other'},'registry_resource_unknown'),

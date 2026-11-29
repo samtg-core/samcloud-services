@@ -39,6 +39,7 @@ class QueueSettings:
     shared_queue_wait_s: int | None = None
     shared_queue_enabled: bool = False
     binding_required: tuple[str, ...] = ()
+    locked_memory_models: tuple[str, ...] = ()
 
     @property
     def shared_queue(self):
@@ -70,7 +71,7 @@ class QueueSettings:
                 raise ValueError('queue configuration must be a regular file')
             raw = resolved.read_bytes()
             document = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
-            fields = {'journal', 'models', 'reservation_mb', 'stint_policy', 'shared_queue_wait_s', 'shared_queue_enabled', 'binding_required'}
+            fields = {'journal', 'models', 'reservation_mb', 'stint_policy', 'shared_queue_wait_s', 'shared_queue_enabled', 'binding_required', 'locked_memory_models'}
             if (not isinstance(document, dict) or not {'journal','models'} <= set(document)
                     or set(document) - fields):
                 raise ValueError('queue configuration requires journal and models, with optional sizing and scheduling policy')
@@ -90,7 +91,8 @@ class QueueSettings:
                        source_sha256=hashlib.sha256(raw).hexdigest(),
                        shared_queue_wait_s=document.get('shared_queue_wait_s'),
                        shared_queue_enabled=document.get('shared_queue_enabled', False),
-                       binding_required=binding_required)
+                       binding_required=binding_required,
+                       locked_memory_models=document.get('locked_memory_models', ()))
         except (OSError, UnicodeError, TypeError, ValueError):
             # Do not quote a malformed file's contents into operational logs.
             raise ValueError('Invalid queue startup configuration') from None
@@ -125,6 +127,13 @@ class QueueSettings:
         if (set(reservations) - set(models) or
                 any(type(value) is not int or value <= 0 for value in reservations.values())):
             raise ValueError('reservation budgets must name configured models with positive MiB')
+        names = self.locked_memory_models
+        if (not isinstance(names, (tuple, list))
+                or any(not isinstance(model, str) or model not in self.binding_required
+                       or model not in reservations for model in names)
+                or len(set(names)) != len(names)):
+            raise ValueError('Locked memory admission requires restricted models with exact budgets')
+        object.__setattr__(self, 'locked_memory_models', tuple(names))
         object.__setattr__(self, 'journal', journal)
         object.__setattr__(self, 'models', MappingProxyType(models))
         object.__setattr__(self, 'reservation_mb', MappingProxyType(reservations))
@@ -139,7 +148,7 @@ class QueueSettings:
             raise ValueError('configuration hash requires its source path')
 
 
-def cold_capacity(resource, required_mb, *, physical, registry, work_permitted):
+def cold_capacity(resource, required_mb, *, physical, registry, work_permitted, locked_memory=None):
     """Evaluate fresh trusted observations BEFORE any resident allocation.
 
     This does not authorize an already-resident model (which needs exact lease
@@ -181,7 +190,20 @@ def cold_capacity(resource, required_mb, *, physical, registry, work_permitted):
     result['registry_available_mb'] = registered
     if required_mb > registered:
         return verdict('unavailable', 'registry_capacity')
-    if not capacity.fits(required_mb, available):
+    if locked_memory is not None:
+        from .exo_groups.load_capacity import fits_locked_envelope
+        total = physical.get('memory_total_mb')
+        limit, wired, device = (locked_memory.get(key) for key in
+                                ('wired_limit_bytes', 'kernel_wired_bytes', 'device_inuse_bytes'))
+        if (type(total) is not int or total <= 0
+                or any(type(v) is not int for v in (limit, wired, device))
+                or not 0 < limit <= total * 2**20
+                or not 0 <= wired <= total * 2**20 or not 0 <= device <= total * 2**20):
+            return verdict('unknown', 'physical_capacity_unknown')
+        fits = fits_locked_envelope(required_mb * 2**20, total * 2**20, limit, wired, device)
+    else:
+        fits = capacity.fits(required_mb, available)
+    if not fits:
         return verdict('unavailable', 'physical_capacity')
     return verdict('available', 'cold_fit')
 
@@ -264,6 +286,8 @@ class QueueStartup:
                 raise ValueError('oMLX startup requires a unique worker and explicit shared-queue budget')
             models.add(model)
             ports.add(worker.binding.port)
+        if set(self.settings.locked_memory_models) - models:
+            raise ValueError('Locked memory admission requires a configured native oMLX worker')
         manager = service.mgr
         try:
             identity = await asyncio.to_thread(manager.sc.verify_token)

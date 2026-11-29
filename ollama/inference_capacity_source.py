@@ -305,6 +305,13 @@ class ManagerCapacitySource:
                     if model in manager.models:
                         publish('unknown','residency_changed')
                         continue
+                    locked_memory = None
+                    uses_locked_memory = model in settings.locked_memory_models
+                    if uses_locked_memory:
+                        from .exo_groups.load_capacity import metal_policy
+                        locked_memory = await source_call(metal_policy, physical)
+                        if self.paused or epoch != self.epoch:
+                            return
                     if handoff is not None:
                         initial = manager.initial_reservations
                         required = initial.required_memory(model, required)
@@ -325,7 +332,7 @@ class ManagerCapacitySource:
                                 # says so. A registry that is short queues the
                                 # request below: a place in line holds no bytes.
                                 early = cold_capacity(resource,required,
-                                    physical=physical,registry=registry,work_permitted=True)
+                                    physical=physical,registry=registry,work_permitted=True,locked_memory=locked_memory)
                                 if early['reason'] == 'physical_capacity':
                                     journal.memory_wait(resource,model,required)
                                     publish('unavailable','physical_capacity')
@@ -364,13 +371,15 @@ class ManagerCapacitySource:
                                 raise ValueError('staged grant is not current exact ownership')
                             registry = dict(registry,available_memory_mb=registry['available_memory_mb']+required)
                             physical = await source_call(manager._collect_stats)
+                            if uses_locked_memory:
+                                locked_memory = await source_call(metal_policy, physical)
                             if self.paused or epoch != self.epoch:
                                 return
                         elif saved is not None and saved['state'] in ('queued','reserved'):
                             handoff.begin()  # unused metadata reservation; no idle default lease
                             return
                     verdict = cold_capacity(resource,required,
-                        physical=physical,registry=registry,work_permitted=True)
+                        physical=physical,registry=registry,work_permitted=True,locked_memory=locked_memory)
                     if handoff is not None:
                         if (verdict['reason'] == 'physical_capacity' and model in pending
                                 and initial.snapshot(model)['state'] == 'reserved'):
