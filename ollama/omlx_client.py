@@ -122,6 +122,10 @@ class QueuedWorker:
         return result
 
 
+class WorkerStartupFailed(RuntimeError):
+    """A tracked child stopped responding correctly before any chat was sent."""
+
+
 class ReservedWorkerLifecycle:
     """Keep the exact initial reservation until the worker has stopped."""
 
@@ -151,7 +155,16 @@ class ReservedWorkerLifecycle:
         if not isinstance(lease, str) or not lease:
             raise RuntimeError('Physical lease admission is unconfirmed')
         self.active[execution] = (lease, None)
-        binding = await self.worker.start(execution, lease)
+        try:
+            binding = await self.worker.start(execution, lease)
+        except WorkerStartupFailed:
+            from .inference_supervisor import BackendEnded
+
+            binding = self.worker.binding
+            self.active[execution] = (lease, binding)
+            await self.finish(grant, binding)
+            raise BackendEnded({'kind': 'error', 'status': 503,
+                                'detail': 'oMLX worker failed before chat dispatch'}) from None
         if not isinstance(binding, WorkerBinding) or binding is not self.worker.binding:
             raise RuntimeError('Worker startup is unconfirmed')
         self.active[execution] = (lease, binding)
@@ -197,16 +210,18 @@ class LocalWorkerProcess:
             stdout=self.output, stderr=asyncio.subprocess.STDOUT)
         for _ in range(120):
             if self.process.returncode is not None:
-                raise RuntimeError('oMLX worker exited during startup')
+                raise WorkerStartupFailed('oMLX worker exited during startup')
             try:
                 await model_status(self.binding.port, self.binding.api_key, self.binding.model)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 await asyncio.sleep(0.5)
                 continue
+            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                raise WorkerStartupFailed('oMLX worker inventory unavailable') from exc
             if self.process.returncode is None:
                 return self.binding
-            raise RuntimeError('oMLX worker exited during inventory check')
-        raise RuntimeError('oMLX worker readiness unconfirmed')
+            raise WorkerStartupFailed('oMLX worker exited during inventory check')
+        raise WorkerStartupFailed('oMLX worker readiness unconfirmed')
 
     async def stop(self, execution, binding):
         if execution != self.execution or binding is not self.binding or self.process is None:

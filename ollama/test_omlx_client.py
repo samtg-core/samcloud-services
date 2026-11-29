@@ -116,3 +116,30 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
         await lifecycle.finish(grant, binding)
         reservations.reconcile_absent.assert_called_once()
         self.assertEqual(lifecycle.active, {})
+
+    async def test_startup_failure_is_terminal_only_after_exact_lease_settlement(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+
+        from ollama.inference_supervisor import BackendEnded
+        from ollama.omlx_client import ReservedWorkerLifecycle, WorkerBinding, WorkerStartupFailed
+
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inventory-model')
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                worker = SimpleNamespace(
+                    binding=binding, start=AsyncMock(side_effect=WorkerStartupFailed),
+                    stop=AsyncMock(), absent=AsyncMock(return_value=True),
+                    confirm_absent=Mock(return_value=True))
+                reservations = SimpleNamespace(
+                    reserve=Mock(return_value='exact-lease'),
+                    reconcile_absent=Mock(return_value={'lease_id': 'exact-lease' if settled else 'other',
+                                                       'state': 'retired'}))
+                lifecycle = ReservedWorkerLifecycle(
+                    reservations, worker, model='public-offering', resource='gpu',
+                    service_id='model-service', memory_mb=61440, ttl_seconds=600)
+                with self.assertRaises(BackendEnded if settled else RuntimeError):
+                    await lifecycle.acquire({'active_execution': 'execution'})
+                worker.stop.assert_awaited_once_with('execution', binding)
+                reservations.reconcile_absent.assert_called_once()
+                self.assertEqual(bool(lifecycle.active), not settled)
