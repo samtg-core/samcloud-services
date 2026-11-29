@@ -36,6 +36,7 @@ class StreamCapture:
         self.decoder = codecs.getincrementaldecoder('utf-8')()
         self.pending = ''
         self.saw_terminal = False
+        self.saw_done = False
         self.provisional = False
         self.count = 0
 
@@ -57,6 +58,7 @@ class StreamCapture:
         if not payload:
             return  # transport comments are not model output
         if payload == '[DONE]':
+            self.saw_done = True
             self.provisional = True
         else:
             value = json.loads(payload)
@@ -127,6 +129,23 @@ class GatewayQueue:
                 or self.supervisor.workers):
             raise ValueError('fresh exact queued provider binding required')
         self.providers[model] = provider
+
+    def bind_omlx_worker(self, worker):
+        """Install an exact oMLX model route during trusted startup."""
+        from .omlx_client import QueuedWorker, ReservedWorkerLifecycle
+
+        if not isinstance(worker, QueuedWorker):
+            raise TypeError('Expected a queued oMLX worker')
+        model = worker.model
+        lifecycle = worker.lifecycle
+        if (not isinstance(lifecycle, ReservedWorkerLifecycle)
+                or lifecycle.model != model
+                or self.models.get(model) != lifecycle.resource
+                or worker.journal is not self.supervisor.journal
+                or model in self.providers or self.supervisor.workers
+                or getattr(self.service.mgr, '_background_started', False)):
+            raise ValueError('Fresh exact oMLX worker binding required')
+        self.providers[model] = worker
 
     async def execute(self, grant, call):
         if call.get('release_after'):

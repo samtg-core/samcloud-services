@@ -236,12 +236,25 @@ class QueueStartup:
     """
     settings: QueueSettings
     work_permitted: bool | None = None
+    omlx_workers: tuple = ()
 
     async def start(self, service):
         if not isinstance(self.settings,QueueSettings):
             raise TypeError('QueueSettings required')
         if self.work_permitted is not None and type(self.work_permitted) is not bool:
             raise ValueError('explicit work permission required')
+        from .omlx_client import LocalWorkerProcess, QueuedWorker, ReservedWorkerLifecycle
+        models = set()
+        ports = set()
+        for model, worker in self.omlx_workers:
+            if (model not in self.settings.models or model in models
+                    or not isinstance(worker, LocalWorkerProcess)
+                    or worker.binding.port in ports
+                    or not self.settings.shared_queue
+                    or not self.settings.reservation_mb.get(model)):
+                raise ValueError('oMLX startup requires a unique worker and explicit shared-queue budget')
+            models.add(model)
+            ports.add(worker.binding.port)
         manager = service.mgr
         try:
             identity = await asyncio.to_thread(manager.sc.verify_token)
@@ -291,6 +304,15 @@ class QueueStartup:
             except Exception:
                 raise RuntimeError('Durable startup requires confirmed absent vision backend') from None
         runtime = QueueRuntime.install(service,self.settings,registry_owner=owner)
+        from .manager import LEASE_TTL
+        for model, worker in self.omlx_workers:
+            lifecycle = ReservedWorkerLifecycle(
+                manager.initial_reservations, worker, model=model,
+                resource=self.settings.models[model], service_id=service.config.SC_SERVICE_ID,
+                memory_mb=self.settings.reservation_mb[model], ttl_seconds=LEASE_TTL)
+            manager.initial_reservations.bind_provider_absence(
+                model, lambda _, worker=worker: worker.confirm_absent(worker.binding.model))
+            runtime.queue.bind_omlx_worker(QueuedWorker(model, runtime.queue.supervisor.journal, lifecycle))
         runtime.bind_capacity_source(work_permitted=self.work_permitted)
         await runtime.release_stranded()
         return runtime
@@ -397,6 +419,8 @@ class QueueRuntime:
             return receipt
         released = []
         for model,resource in self.settings.models.items():
+            if model in self.queue.providers:
+                continue
             try:
                 row = store.snapshot(model)
             except Conflict:

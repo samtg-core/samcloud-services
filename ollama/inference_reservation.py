@@ -335,6 +335,16 @@ class InitialReservations:
             db.execute("UPDATE initial_reservations SET state='retired' WHERE model=?", (model,))
             return row['lease_id']
 
+    def bind_provider_absence(self, model, observe):
+        """Use this provider's observation on every release path for the model."""
+        if model not in self.models or not callable(observe):
+            raise ValueError('Configured model and absence observer required')
+        if not hasattr(self, '_provider_absence'):
+            self._provider_absence = {}
+        if model in self._provider_absence:
+            raise ValueError('Model already has an absence observer')
+        self._provider_absence[model] = observe
+
     def reconcile_absent(self, model, *, confirm_absent):
         """Retire ONLY the saved exact lease after affirmative provider absence.
 
@@ -347,6 +357,7 @@ class InitialReservations:
         """
         if model not in self.models or not callable(confirm_absent):
             raise ValueError('configured model and trusted provider observation required')
+        confirm_absent = getattr(self, '_provider_absence', {}).get(model, confirm_absent)
         with self._owned() as db:
             row = db.execute('SELECT * FROM initial_reservations WHERE model=?', (model,)).fetchone()
             if row is None or not row['lease_id']:
