@@ -169,3 +169,28 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
             lifecycle.finish.side_effect = RuntimeError('cleanup unconfirmed')
             with self.assertRaisesRegex(RuntimeError, 'cleanup unconfirmed'):
                 await worker.execute(grant, call)
+
+    async def test_other_http_failures_do_not_settle_worker(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from ollama.omlx_client import QueuedWorker, WorkerBinding, capture_chat
+
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inventory-model')
+        lifecycle = SimpleNamespace(acquire=AsyncMock(return_value=binding), finish=AsyncMock())
+        worker = QueuedWorker('public-offering', object(), lifecycle)
+        grant = {'active_execution': 'execution', 'model': 'public-offering'}
+        call = {'operation': 'chat', 'body': {}}
+
+        for code, detail in ((400, 'Unsupported request'), (502, 'Bad gateway')):
+            with self.subTest(code=code):
+                def refuse(_):
+                    return httpx.Response(code, json={'error': {'message': detail}})
+
+                async def reject(*args):
+                    return await capture_chat(*args, transport=httpx.MockTransport(refuse))
+
+                with patch('ollama.omlx_client.capture_chat', side_effect=reject):
+                    with self.assertRaises(httpx.HTTPStatusError):
+                        await worker.execute(grant, call)
+                lifecycle.finish.assert_not_awaited()
