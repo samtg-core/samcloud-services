@@ -172,17 +172,18 @@ Current queue/native deployments may run pinned source ahead of this repository
 main. Record their exact revisions in the deployment configuration; installing
 this harness does not upgrade a serving gateway or prove rail availability.
 
-### Concurrent chat on two resident models
+### Concurrent chat with independent reservations
 
-A shared queue can opt in with `"parallel_models": ["model-a", "model-b"]` inside its
-`stint_policy`. Both models must have explicit reservations on the same physical
-resource and use different configured Ollama backends. The second call can start
-while the first runs when both exact leases and resident models pass the existing
-capacity checks. A cold model still gets its usual queued load. Each call has
-its own grant, execution ID and process-lifetime claim.
+Set `"capacity_parallel": true` in the shared queue's `stint_policy` to admit chat
+on any configured model with a confirmed reservation and an independent Ollama
+worker. There is no fixed model count. The legacy two-model `parallel_models`
+option remains supported for existing configurations.
 
-Only the first queued grant with a saved call can take the second slot. An
-incompatible head waits for the pair to drain. An unknown lease, a service
-handoff, or uncertain compute prevents new parallel admission. The second
-work-session grant yields its scheduling preference when that call ends.
-Recovery quarantines each interrupted execution by its original ID.
+Each call keeps its own grant and execution ID. Residency uses the existing
+process-lifetime claim. A cold Ollama worker must have an explicit route and an
+active, independently verified initial reservation before it can join. The
+head waiter must pass the capacity checks against
+each running worker. An incompatible head waits in place. Unknown ownership,
+a service handoff, and uncertain compute prevent new parallel admission.
+Additional work-session grants yield their scheduling preference when their
+call ends. Recovery tracks interrupted executions by their original IDs.
