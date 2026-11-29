@@ -77,7 +77,7 @@ class QueueSettings:
             reservations = document.get('reservation_mb', {})
             policy = document.get('stint_policy', {})
             if (not isinstance(policy,dict) or
-                    set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models'}):
+                    set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models','capacity_parallel'}):
                 raise ValueError('explicit service-owned stint policy required')
             binding_required = document.get('binding_required', ())
             if (not isinstance(document['journal'], str) or
@@ -119,6 +119,8 @@ class QueueSettings:
         if pair and (not self.shared_queue_enabled or not set(pair) <= set(reservations)
                      or not set(pair) <= set(models) or models[pair[0]] != models[pair[1]]):
             raise ValueError('parallel models require reservations on the same shared resource')
+        if self.stint_policy.capacity_parallel and (not self.shared_queue_enabled or set(reservations) != set(models)):
+            raise ValueError('capacity-based concurrency requires explicit reservations for the shared queue')
         if (self.shared_queue_wait_s is not None and
                 (type(self.shared_queue_wait_s) is not int or self.shared_queue_wait_s <= 0)):
             raise ValueError('shared queue requires explicit positive metadata wait')

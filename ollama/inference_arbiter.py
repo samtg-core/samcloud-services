@@ -67,8 +67,15 @@ class StintPolicy:
     idle_grace_seconds: float | None = None
     fairness_seconds: float | None = None
     parallel_models: tuple[str, ...] = ()
+    capacity_parallel: bool = False
+
+    @property
+    def parallel_enabled(self):
+        return self.capacity_parallel or bool(self.parallel_models)
 
     def __post_init__(self):
+        if type(self.capacity_parallel) is not bool or (self.capacity_parallel and self.parallel_models):
+            raise ValueError("choose either capacity-based or legacy model-pair scheduling")
         names = self.parallel_models
         if not isinstance(names, (tuple, list)) or (names and
                 (len(names) != 2 or any(not isinstance(n, str) or not n.strip() for n in names)
@@ -197,7 +204,14 @@ class Arbiter:
             if 'parallel_slot' not in columns:
                 self.db.execute("ALTER TABLE grants ADD COLUMN parallel_slot INTEGER NOT NULL DEFAULT 0 "
                                 "CHECK(parallel_slot IN (0,1))")
-            if stint_policy and stint_policy.parallel_models:
+            if stint_policy and stint_policy.capacity_parallel:
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_primary_owner ON grants(resource) "
+                                "WHERE state IN ('granted','uncertain') AND parallel_slot=0")
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_model ON grants(resource,model) "
+                                "WHERE state IN ('granted','uncertain')")
+                self.db.execute('DROP INDEX IF EXISTS one_owner_per_slot')
+                self.db.execute('DROP INDEX IF EXISTS one_resource_owner')
+            elif stint_policy and stint_policy.parallel_models:
                 self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_slot ON grants(resource,parallel_slot) "
                                 "WHERE state IN ('granted','uncertain')")
                 self.db.execute('DROP INDEX IF EXISTS one_resource_owner')
@@ -580,25 +594,30 @@ class Arbiter:
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
             return self.execution(execution_id, owner)
 
-    def _parallel_candidate(self, incumbent, permitted_pair):
+    def _parallel_candidate(self, owners, permitted_pair):
         policy = self.stint_policy
-        if (not policy or incumbent['model'] not in policy.parallel_models or
-                incumbent['parallel_slot'] or incumbent['yield_requested'] or permitted_pair is None):
+        if not policy or not policy.parallel_enabled or permitted_pair is None:
             return None
-        # Look only at the actual FIFO head. An incompatible waiter drains the
-        # pair before subsequent work can enter the second slot.
-        resource = incumbent['resource']
+        if any(owner['state'] != 'granted' or not owner['active_execution']
+               or owner['release_requested'] or owner['yield_requested'] for owner in owners):
+            return None
+        resource = owners[0]['resource']
         head = self._ready_grant(resource)
-        if (head is None or head['model'] == incumbent['model'] or
-                head['model'] not in policy.parallel_models or head['release_requested']):
+        active_models = {owner['model'] for owner in owners}
+        if head is None or head['model'] in active_models or head['release_requested']:
             return None
-        rows = self.db.execute("""SELECT e.request FROM executions e WHERE
-            (e.id=? OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
+        models = active_models | {head['model']}
+        if not policy.capacity_parallel and (owners[0]['parallel_slot'] or not models <= set(policy.parallel_models)):
+            return None
+        executions = [owner['active_execution'] for owner in owners]
+        placeholders = ','.join('?' for _ in executions)
+        rows = self.db.execute(f"""SELECT e.request FROM executions e WHERE
+            (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
             (SELECT 1 FROM dependency_continuations h WHERE h.execution_id=e.id AND h.phase!='closed')""",
-            (incumbent['active_execution'], head['id'])).fetchall()
-        if len(rows) != 2 or any(json.loads(row['request']).get('operation') != 'chat' for row in rows):
+            (*executions, head['id'])).fetchall()
+        if len(rows) != len(owners) + 1 or any(json.loads(row['request']).get('operation') != 'chat' for row in rows):
             return None
-        if permitted_pair(resource, incumbent['model'], head['model']) is not True:
+        if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):
             return None
         return head
 
@@ -618,25 +637,22 @@ class Arbiter:
             owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
                                      "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
                                      (resource,)).fetchall()
-            if len(owners) > 1:
-                secondary = owners[1]
-                if (secondary['state'] == 'granted' and not secondary['active_execution']
-                        and not secondary['release_requested']):
-                    # A fenced recovery may already have settled the second call.
-                    self._handoff(secondary, 'parallel_call_ended', now)
-                    owners = owners[:1]
-                else:
-                    return None
+            # Additional owners borrow capacity for one call. Clear a
+            # recovered idle borrower without disturbing the remaining owners.
+            for owner in owners[:]:
+                if (owner['parallel_slot'] and owner['state'] == 'granted'
+                        and not owner['active_execution'] and not owner['release_requested']):
+                    self._handoff(owner, 'parallel_call_ended', now)
+                    owners.remove(owner)
             grant = owners[0] if owners else None
             slot = 0
-            if grant is not None:
-                if grant['state'] == 'uncertain' or grant['release_requested']:
+            if len(owners) > 1 or (grant is not None and grant['active_execution']):
+                grant = self._parallel_candidate(owners, permitted_pair)
+                if grant is None:
                     return None
-                if grant['active_execution']:
-                    grant = self._parallel_candidate(grant, permitted_pair)
-                    if grant is None:
-                        return None
-                    slot = 1
+                slot = 1
+            elif grant is not None and (grant['state'] == 'uncertain' or grant['release_requested']):
+                return None
             dependency_selected = False
             if grant is not None and not slot:
                 dependent = self._dispatch_dependency(grant, permitted_model, now)

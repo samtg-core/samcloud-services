@@ -51,6 +51,7 @@ class ManagerCapacitySource:
         self.last_model = {}
         self.observed_residency = {}
         self.native_leases = {}
+        self.observed_cold_reservations = {}
         self.epoch = 0
         self.external = {}
         self.lock = asyncio.Lock()
@@ -106,14 +107,36 @@ class ManagerCapacitySource:
             return self.permitted_native_pair(resource, first, second, incumbent, candidate)
         if any(self.permitted_model(resource, name) is not True for name in (first, second)):
             return False
-        observations = [self.observed_residency.get((resource, name)) for name in (first, second)]
-        if any(not row or getattr(row[1], 'backend', None) != 'ollama' or not row[2]
-               for row in observations):
+        manager = self.runtime.manager
+        client = manager.ollama
+        if client._backend(first) == client._backend(second):
             return False
-        if observations[0][2] == observations[1][2]:
-            return False
-        client = self.runtime.manager.ollama
-        return client._backend(first) != client._backend(second)
+        policy = getattr(getattr(self.runtime, 'settings', None), 'stint_policy', None)
+        allow_cold = bool(policy and policy.capacity_parallel)
+        leases = []
+        for model in (first, second):
+            observed = self.observed_residency.get((resource, model))
+            if observed and getattr(observed[1], 'backend', None) == 'ollama' and observed[2]:
+                leases.append(observed[2])
+                continue
+            if not allow_cold or not observed or observed[1] is not None:
+                return False
+            from . import config
+            from .manager import match_exo_tier, match_vlm_model, match_whisper_model
+            if (config.AUTO_EVICT or client._model_key(model) not in client.model_backends
+                    or match_exo_tier(model) or match_vlm_model(model) or match_whisper_model(model)):
+                return False
+            claim = self.observed_cold_reservations.get((resource, model))
+            if claim is None or claim[1] <= time.time():
+                return False
+            try:
+                intent = manager.initial_reservations.snapshot(model)
+            except (OSError, RuntimeError):
+                return False
+            if not intent or intent['state'] != 'reserved' or intent['lease_id'] != claim[0]:
+                return False
+            leases.append(claim[0])
+        return len(set(leases)) == len(leases)
 
     def guard(self,resource):
         """Recheck exact ownership/expiry at dispatch, without network I/O."""
@@ -293,6 +316,8 @@ class ManagerCapacitySource:
                     continue
                 staged_native = None
                 if mm is None:
+                    self.observed_cold_reservations.pop((resource,model), None)
+                    cold_claim = None
                     from .inference_arbiter import Conflict
                     store=self.binding.actor.store
                     try:
@@ -431,6 +456,7 @@ class ManagerCapacitySource:
                                 raise ValueError('staged grant is not current exact ownership')
                             if native is not None and handoff._foreign(registry) is None:
                                 staged_native = (owned, self.native_expiry(registry, native, owned), None)
+                            cold_claim = (owned, expiry.timestamp())
                             registry = dict(registry,available_memory_mb=registry['available_memory_mb']+required)
                             physical = await source_call(manager._collect_stats)
                             if self.paused or epoch != self.epoch:
@@ -459,6 +485,8 @@ class ManagerCapacitySource:
                         elif verdict['state'] == 'available':
                             journal.memory_wait(resource,model,None)
                     if verdict['state'] == 'available':
+                        if cold_claim is not None:
+                            self.observed_cold_reservations[resource,model] = cold_claim
                         self.observed_residency[resource,model] = (model,None,None)
                         if staged_native is not None:
                             self.native_leases[resource, model] = staged_native
@@ -501,6 +529,25 @@ class ManagerCapacitySource:
                     self.observed_residency[resource,model] = (model,mm,lease)
                     publish('available','resident_existing_policy')
                     continue
+                device_budget = receipt['memory_mb']
+                if getattr(getattr(settings, 'stint_policy', None), 'capacity_parallel', False):
+                    # Device use is aggregate. Compare it with the service's
+                    # current claims on this pool, while sizing each model
+                    # against its own receipt below.
+                    now = time.time()
+                    own_claims = {
+                        row['id']: row['memory_mb'] for row in leases
+                        if row.get('service_id') == receipt['service_id']
+                        and row.get('agent_id') == receipt['agent_id']
+                        and row.get('resource_id') == resource
+                        and row['status'] == 'active' and row['exclusive'] == 0
+                        and type(row.get('memory_mb')) is int and row['memory_mb'] > 0
+                        and datetime.fromisoformat(row['expires_at']).timestamp() > now
+                    }
+                    if own_claims.get(lease) != receipt['memory_mb']:
+                        publish('unknown','aggregate_reservation_unconfirmed')
+                        continue
+                    device_budget = sum(own_claims.values())
                 free,device = physical.get('memory_available_mb'),physical.get('memory_device_inuse_mb')
                 if type(free) is not int or free < 0 or type(device) is not int or device < 0:
                     publish('unknown','physical_capacity_unknown')
@@ -508,7 +555,7 @@ class ManagerCapacitySource:
                     publish('unknown','reservation_under_budget')
                 elif capacity.usable_mb(free) <= 0:
                     publish('unavailable','host_headroom')
-                elif device > receipt['memory_mb']:
+                elif device > device_budget:
                     # Aggregate includes foreign/OS device use: withdraw, but
                     # do not attribute the excess to a model or cancel its work.
                     publish('unavailable','device_usage_exceeds_reservation')
