@@ -125,3 +125,40 @@ class PairCapacityEvidence(unittest.TestCase):
         source.permitted_model.return_value = True
         client._backend = lambda _: 'http://same'
         self.assertFalse(allowed())
+
+    def test_native_pair_requires_live_worker_and_distinct_staged_reservation(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        runtime = SimpleNamespace(capacity=SimpleNamespace())
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        first = ('gpu', 'loop')
+        second = ('gpu', 'dflash')
+        source.last_model[first] = {'reason': 'native_worker_active'}
+        expiry = time.time() + 120
+        binding = SimpleNamespace(port=18961)
+        process = SimpleNamespace(returncode=None)
+        worker = SimpleNamespace(binding=binding, execution='exec-1', process=process)
+        incumbent = SimpleNamespace(worker=worker, active={'exec-1': ('lease-1', binding)})
+        candidate = SimpleNamespace(active={}, worker=SimpleNamespace(
+            execution=None, binding=SimpleNamespace(port=18962)))
+        source.native_leases[first] = ('lease-1', expiry, 'exec-1')
+        source.native_leases[second] = ('lease-2', expiry, None)
+
+        def allowed():
+            return source.permitted_native_pair('gpu', 'loop', 'dflash', incumbent, candidate)
+
+        self.assertTrue(allowed())
+        for reservation in (('lease-1', expiry, None), ('lease-2', time.time() - 1, None),
+                            ('lease-2', expiry, 'exec-2')):
+            source.native_leases[second] = reservation
+            self.assertFalse(allowed())
+        source.native_leases[second] = ('lease-2', expiry, None)
+        candidate.worker.binding.port = binding.port
+        self.assertFalse(allowed())
+        candidate.worker.binding.port = 18962
+        process.returncode = 0
+        self.assertFalse(allowed())
