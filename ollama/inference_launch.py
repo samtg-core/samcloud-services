@@ -40,6 +40,8 @@ def configured_omlx_worker(path):
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'LANG') if key in os.environ}
     if binding.protocol == 'mlx-serve':
         env.update(MLX_SERVE_WORKER_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    elif binding.protocol == 'splash':
+        env.update(SPLASH_API_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     return config['model'], LocalWorkerProcess(binding, command, env=env, output=None)
 
 

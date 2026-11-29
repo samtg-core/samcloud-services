@@ -56,7 +56,7 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'[DONE]', await response.aread())
         self.assertEqual(paths, ['/v1/models', '/v1/chat/completions'])
         mismatch = httpx.MockTransport(lambda _: httpx.Response(200, json={'data': [{'id': 'wrong'}]}))
-        with self.assertRaisesRegex(ValueError, 'configured MLX Serve worker'):
+        with self.assertRaisesRegex(ValueError, 'configured mlx-serve worker'):
             await worker_status(binding, transport=mismatch)
 
     async def test_template_effort_requires_budget_too(self):

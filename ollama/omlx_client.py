@@ -2,6 +2,8 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import os
+import signal
 
 import httpx
 
@@ -17,7 +19,7 @@ class WorkerBinding:
     def __post_init__(self):
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError('Missing local oMLX worker port')
-        if self.protocol not in ('omlx', 'mlx-serve'):
+        if self.protocol not in ('omlx', 'mlx-serve', 'splash'):
             raise ValueError('Unknown local worker protocol')
         if not self.api_key or not self.model:
             raise ValueError('Missing oMLX worker credential or model')
@@ -46,7 +48,7 @@ async def worker_status(binding, *, transport=None):
         response.raise_for_status()
     rows = response.json()['data']
     if len(rows) != 1 or rows[0]['id'] != binding.model:
-        raise ValueError('Expected the configured MLX Serve worker model')
+        raise ValueError(f'Expected the configured {binding.protocol} worker model')
     return rows[0]
 
 
@@ -74,6 +76,14 @@ async def chat(port, api_key, model, request, *, transport=None, reasoning_level
                 reasoning_levels = status.get('reasoning_levels') or []
             if not isinstance(effort, str) or effort not in reasoning_levels:
                 raise ValueError('Unsupported oMLX reasoning_effort')
+    elif protocol == 'splash':
+        effort = body.pop('reasoning_effort', None)
+        if effort is not None:
+            template = dict(body.get('chat_template_kwargs') or {})
+            if 'reasoning_effort' in template and template['reasoning_effort'] != effort:
+                raise ValueError('Conflicting reasoning_effort values')
+            template['reasoning_effort'] = effort
+            body['chat_template_kwargs'] = template
     elif protocol != 'mlx-serve':
         raise ValueError('Unknown local worker protocol')
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
@@ -212,7 +222,8 @@ class LocalWorkerProcess:
         self.execution = execution
         self.process = await asyncio.create_subprocess_exec(
             *self.command, env=self.env, stdin=asyncio.subprocess.DEVNULL,
-            stdout=self.output, stderr=asyncio.subprocess.STDOUT)
+            stdout=self.output, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=self.binding.protocol == 'splash')
         for _ in range(120):
             if self.process.returncode is not None:
                 raise RuntimeError('oMLX worker exited during startup')
@@ -231,7 +242,10 @@ class LocalWorkerProcess:
             raise RuntimeError('Worker identity changed before stop')
         if self.process.returncode is None:
             try:
-                self.process.terminate()
+                if binding.protocol == 'splash':
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                else:
+                    self.process.terminate()
             except ProcessLookupError:
                 pass
         await self.process.wait()
@@ -240,7 +254,17 @@ class LocalWorkerProcess:
         return execution == self.execution and binding is self.binding and self.confirm_absent(binding.model)
 
     def confirm_absent(self, model):
-        return model == self.binding.model and self.process is not None and self.process.returncode is not None
+        if model != self.binding.model or self.process is None or self.process.returncode is None:
+            return False
+        if self.binding.protocol != 'splash':
+            return True
+        try:
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
 
     def settled(self, execution):
         if execution != self.execution or not self.confirm_absent(self.binding.model):
