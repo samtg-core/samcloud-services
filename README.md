@@ -516,5 +516,5 @@ requires a provider-verified inference binding that allows the requested
 model. The compatibility chat, completion, model-control and transcription
 queue paths refuse binding-required models. For isolated evaluations,
 configure distinct offering names and distinct service-owned cache paths
-and assign one offering to each eval binding. Keep eval-only aliases out of
-the ordinary discovery catalog when staging the deployment.
+and assign one offering to each eval binding. OpenAI model discovery excludes restricted names from its list and single-model
+lookup. Operator inventory can still show them for diagnostics.

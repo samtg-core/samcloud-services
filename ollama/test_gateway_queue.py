@@ -76,6 +76,17 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.exception.status_code, 403)
         self.assertEqual(self.backend.entered, [])
 
+    async def test_binding_required_offering_hidden_from_openai_discovery(self):
+        self.queue.binding_required = frozenset({'qwen'})
+        offering = {'resident': [{'name': 'qwen', 'backend': 'ollama'}], 'loadable': [
+            {'name': 'other', 'backend': 'ollama'}], 'pool': None}
+        with patch.object(self.manager, 'offering', return_value=offering):
+            listing = await server.list_models_openai()
+            self.assertEqual([entry['id'] for entry in listing['data']], ['other'])
+            with self.assertRaises(server.HTTPException) as denied:
+                await server.retrieve_model_openai('qwen')
+            self.assertEqual(denied.exception.status_code, 404)
+
     async def asyncTearDown(self):
         self.backend.gate.set()
         await asyncio.gather(*list(self.queue.supervisor.workers.values()))

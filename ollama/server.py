@@ -901,10 +901,11 @@ async def list_models_openai():
     now = int(time.time())
     seen: set = set()
     data: list[dict] = []
+    restricted = getattr(inference_dispatcher, 'binding_required', ())
 
     def add(model_id: str, owned_by: str, status: str, memory_mb=None,
             context_length=None):
-        if model_id and model_id not in seen:
+        if model_id and model_id not in seen and model_id not in restricted:
             seen.add(model_id)
             entry = {
                 "id": model_id,
