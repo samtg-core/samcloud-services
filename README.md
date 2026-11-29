@@ -518,3 +518,6 @@ queue paths refuse binding-required models. For isolated evaluations,
 configure distinct offering names and distinct service-owned cache paths
 and assign one offering to each eval binding. OpenAI model discovery excludes restricted names from its list and single-model
 lookup. Operator inventory can still show them for diagnostics.
+For an existing queue whose ordinary offers use dynamic sizing, provide an
+override for every binding-required offer and leave the ordinary offers
+on dynamic sizing. A full reservation map is also accepted.

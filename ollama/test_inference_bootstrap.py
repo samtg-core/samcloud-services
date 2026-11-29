@@ -175,6 +175,20 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(dict(QueueSettings.from_file(path).reservation_mb),{})
                 self.assertFalse((Path(folder)/'queue.sqlite').exists())
 
+    def test_file_loader_adds_binding_only_budgets_to_existing_sizing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'queue.json'
+            doc = dict(journal=str(Path(folder) / 'queue.sqlite'),
+                       models={'qwen': 'gpu', 'private-eval': 'gpu'},
+                       binding_required=['private-eval'], reservation_mb={'private-eval': 100})
+            path.write_text(json.dumps(doc))
+            settings = QueueSettings.from_file(path)
+            self.assertEqual(dict(settings.reservation_mb), {'private-eval': 100})
+            self.assertEqual(settings.binding_required, ('private-eval',))
+            path.write_text(json.dumps(dict(doc, reservation_mb={'qwen': 100})))
+            with self.assertRaises(ValueError):
+                QueueSettings.from_file(path)
+
     def test_file_loader_pins_between_request_grace_not_a_compute_deadline(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'queue.json'

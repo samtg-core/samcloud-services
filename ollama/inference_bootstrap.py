@@ -79,18 +79,22 @@ class QueueSettings:
             if (not isinstance(policy,dict) or
                     set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models'}):
                 raise ValueError('explicit service-owned stint policy required')
+            binding_required = document.get('binding_required', ())
             if (not isinstance(document['journal'], str) or
                     not isinstance(document['models'], dict) or
                     not isinstance(reservations, dict) or
-                    (reservations and set(document['models']) != set(reservations))):
-                raise ValueError('exact model/resource map and optional complete reservation map required')
+                    not isinstance(binding_required, (list, tuple)) or
+                    any(not isinstance(model, str) for model in binding_required) or
+                    (reservations and set(reservations) not in
+                     (set(document['models']), set(binding_required)))):
+                raise ValueError('exact model map and complete or binding-only reservation map required')
             return cls(Path(document['journal']), document['models'],
                        stint_policy=StintPolicy(**policy),
                        reservation_mb=reservations, source_path=resolved,
                        source_sha256=hashlib.sha256(raw).hexdigest(),
                        shared_queue_wait_s=document.get('shared_queue_wait_s'),
                        shared_queue_enabled=document.get('shared_queue_enabled', False),
-                       binding_required=document.get('binding_required', ()))
+                       binding_required=binding_required)
         except (OSError, UnicodeError, TypeError, ValueError):
             # Do not quote a malformed file's contents into operational logs.
             raise ValueError('Invalid queue startup configuration') from None
