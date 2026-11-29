@@ -286,6 +286,14 @@ class Arbiter:
             WHERE g.resource=? AND e.state='queued' AND g.state IN ('queued','granted')
                 AND g.release_requested=0 GROUP BY g.model ORDER BY first,g.model''', (resource,))]
 
+    def has_active_model(self, resource, model):
+        """An exact durable owner may still be loading an unlisted model."""
+        return self.db.execute(
+            """SELECT 1 FROM grants WHERE resource=? AND model=?
+               AND state IN ('granted','uncertain') AND active_execution IS NOT NULL LIMIT 1""",
+            (resource, model),
+        ).fetchone() is not None
+
     def _handoff(self, grant, reason, now):
         """Yield scheduling preference, not residency, saved results or executions."""
         if grant['active_execution'] or grant['state'] != 'granted':

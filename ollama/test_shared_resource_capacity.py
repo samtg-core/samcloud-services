@@ -205,6 +205,34 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests),3)
         self.assertNotEqual(self.initial.snapshot(vision)['lease_id'],old)
 
+    async def test_cold_load_keeps_claim_while_previous_residency_is_retired(self):
+        old = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                   memory_mb=100, ttl_seconds=LEASE_TTL)
+        store = self.runtime.residency_actor.store
+        store.register('qwen', resource='gpu', model='qwen', receipt=self.rows[0])
+        self.release(old)
+        store.retire('qwen', self.rows[0])
+        self.initial.reconcile_absent('qwen', confirm_absent=lambda _: True)
+
+        journal = self.runtime.queue.supervisor.journal
+        self.demand()
+        execution = journal.dispatch_next('gpu')['execution']['id']
+        current = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                       memory_mb=100, ttl_seconds=LEASE_TTL)
+        self.assertNotEqual(current, old)
+        self.assertEqual(self.running, [])  # the backend has not reported the model yet
+
+        for state in ('running', 'uncertain'):
+            if state == 'uncertain':
+                journal.uncertain(execution)
+            with self.subTest(state=state):
+                await self.source.refresh(self.physical)
+                self.assertEqual(self.initial.snapshot('qwen')['lease_id'], current)
+                self.assertEqual(self.initial.snapshot('qwen')['state'], 'handed_off')
+                self.assertEqual(self.rows[-1]['status'], 'active')
+                self.assertIsNone(self.runtime.shared_resource.task)
+                self.assertIsNone(self.source.permitted_model('gpu', 'qwen'))
+
     async def test_cooled_vision_retires_pre_rollover_initial_without_draining_text(self):
         from .manager import VLM_MODELS
         vision=next(iter(VLM_MODELS.values()))['default']

@@ -332,6 +332,13 @@ class ManagerCapacitySource:
                     needs_initial_retirement = (handoff is not None and former is not None and prior_intent is not None
                         and prior_intent['state'] == 'handed_off')
                     if former is not None and (former['state']!='retired' or needs_initial_retirement):
+                        # A cold load owns its claim before it appears in either
+                        # model inventory. The old residency row cannot prove the
+                        # newly dispatched load absent.
+                        if (handoff is not None and self.runtime.queue.supervisor.journal
+                                .has_active_model(resource, model)):
+                            publish('unknown', 'provider_execution_owns_capacity')
+                            continue
                         ended=await source_call(lambda:manager.sc.list_leases(
                             resource_id=resource,service_id=store.service))
                         from .manager import VLM_MODELS, match_whisper_model
