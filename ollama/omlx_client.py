@@ -1,9 +1,14 @@
 """Native oMLX chat transport for the service-owned loopback worker."""
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import httpx
+
+class ContextRejected(Exception):
+    """The local worker rejected the prompt before entering its stream."""
+
 
 @dataclass(frozen=True)
 class WorkerBinding:
@@ -61,6 +66,19 @@ async def chat(port, api_key, model, request, *, transport=None, reasoning_level
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
         async with client.stream('POST', f'http://127.0.0.1:{port}/v1/chat/completions',
                                  headers={'Authorization': 'Bearer ' + api_key}, json=body) as response:
+            if response.status_code == 400:
+                await response.aread()
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
+                if isinstance(error, dict):
+                    detail = error.get('detail', error.get('error'))
+                    if isinstance(detail, dict):
+                        detail = detail.get('message')
+                    if isinstance(detail, str) and re.fullmatch(
+                            r'Prompt is too long: [0-9]+ tokens > [0-9]+ maximum context length', detail):
+                        raise ContextRejected()
             response.raise_for_status()
             yield response
 
@@ -117,7 +135,13 @@ class QueuedWorker:
         binding = await self.lifecycle.acquire(grant)
         if not isinstance(binding, WorkerBinding):
             raise RuntimeError('Worker admission is unconfirmed')
-        result = await capture_chat(binding, call['body'], self.journal, execution_id)
+        try:
+            result = await capture_chat(binding, call['body'], self.journal, execution_id)
+        except ContextRejected:
+            from .inference_supervisor import BackendEnded
+            await self.lifecycle.finish(grant, binding)
+            raise BackendEnded({'kind': 'error', 'status': 400, 'code': 'context_length_exceeded',
+                                'detail': 'The oMLX prompt exceeded the configured context window'}) from None
         await self.lifecycle.finish(grant, binding)
         return result
 

@@ -143,3 +143,29 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
                 worker.stop.assert_awaited_once_with('execution', binding)
                 reservations.reconcile_absent.assert_called_once()
                 self.assertEqual(bool(lifecycle.active), not settled)
+
+    async def test_context_rejection_settles_worker_before_terminal_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from ollama.inference_supervisor import BackendEnded
+        from ollama.omlx_client import ContextRejected, QueuedWorker, WorkerBinding
+
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inventory-model')
+        response = httpx.MockTransport(lambda _: httpx.Response(
+            400, json={'error': {'message': 'Prompt is too long: 68457 tokens > 65536 maximum context length'}}))
+        with self.assertRaises(ContextRejected):
+            async with chat(binding.port, binding.api_key, binding.model, {}, transport=response):
+                self.fail('A rejected prompt must not enter a stream')
+        lifecycle = SimpleNamespace(acquire=AsyncMock(return_value=binding), finish=AsyncMock())
+        worker = QueuedWorker('public-offering', object(), lifecycle)
+        grant = {'active_execution': 'execution', 'model': 'public-offering'}
+        call = {'operation': 'chat', 'body': {}}
+        with patch('ollama.omlx_client.capture_chat', side_effect=ContextRejected):
+            with self.assertRaises(BackendEnded) as caught:
+                await worker.execute(grant, call)
+            self.assertEqual(caught.exception.result['code'], 'context_length_exceeded')
+            lifecycle.finish.assert_awaited_once_with(grant, binding)
+            lifecycle.finish.side_effect = RuntimeError('cleanup unconfirmed')
+            with self.assertRaisesRegex(RuntimeError, 'cleanup unconfirmed'):
+                await worker.execute(grant, call)
