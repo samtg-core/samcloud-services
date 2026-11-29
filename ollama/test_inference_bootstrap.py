@@ -185,6 +185,15 @@ class SettingsTests(unittest.TestCase):
             settings = QueueSettings.from_file(path)
             self.assertEqual(dict(settings.reservation_mb), {'private-eval': 100})
             self.assertEqual(settings.binding_required, ('private-eval',))
+            host = service()
+            host.mgr = SimpleNamespace(sc=Mock(), durable_inference=False)
+            runtime = QueueRuntime.install(host, settings, registry_owner='owner')
+            try:
+                self.assertEqual(host.mgr.initial_reservations.required_memory('qwen', 20), 20)
+                self.assertEqual(host.mgr.initial_reservations.required_memory('private-eval', 20), 100)
+                host.mgr.sc.request_lease.assert_not_called()
+            finally:
+                runtime.queue.supervisor.close()
             path.write_text(json.dumps(dict(doc, reservation_mb={'qwen': 100})))
             with self.assertRaises(ValueError):
                 QueueSettings.from_file(path)

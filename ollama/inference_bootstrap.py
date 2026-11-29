@@ -82,12 +82,8 @@ class QueueSettings:
             binding_required = document.get('binding_required', ())
             if (not isinstance(document['journal'], str) or
                     not isinstance(document['models'], dict) or
-                    not isinstance(reservations, dict) or
-                    not isinstance(binding_required, (list, tuple)) or
-                    any(not isinstance(model, str) for model in binding_required) or
-                    (reservations and set(reservations) not in
-                     (set(document['models']), set(binding_required)))):
-                raise ValueError('exact model map and complete or binding-only reservation map required')
+                    not isinstance(reservations, dict)):
+                raise ValueError('exact model and reservation maps required')
             return cls(Path(document['journal']), document['models'],
                        stint_policy=StintPolicy(**policy),
                        reservation_mb=reservations, source_path=resolved,
@@ -117,6 +113,8 @@ class QueueSettings:
             raise ValueError('Binding restrictions require unique configured model names')
         object.__setattr__(self, 'binding_required', tuple(self.binding_required))
         reservations = dict(self.reservation_mb)
+        if reservations and set(reservations) not in (set(models), set(self.binding_required)):
+            raise ValueError('Reservation map must cover all models or exactly the binding-required models')
         pair = self.stint_policy.parallel_models
         if pair and (not self.shared_queue_enabled or not set(pair) <= set(reservations)
                      or not set(pair) <= set(models) or models[pair[0]] != models[pair[1]]):
@@ -358,8 +356,6 @@ class QueueRuntime:
                     getattr(manager,'initial_reservations',None) or
                     getattr(manager,'durable_inference',False)):
                 raise RuntimeError('Queue installation requires a fresh manager before startup adoption')
-            if settings.reservation_mb and set(settings.reservation_mb) != set(settings.models):
-                raise ValueError('explicit reservation overrides must cover every model')
             if set(settings.models.values()) != {service.config.SC_RESOURCE_ID}:
                 raise ValueError('model resources must match this manager local allocation target')
             # The launcher must verify its own registry bearer before binding;
