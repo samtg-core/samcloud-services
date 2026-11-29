@@ -342,6 +342,22 @@ class InitialReservation(unittest.TestCase):
                     store.reserve(state, resource='gpu', service_id='service', memory_mb=200, ttl_seconds=3600)
                 self.client.request_lease.assert_not_called()
 
+    def test_capacity_read_waits_for_same_actor_retirement(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        started = Event()
+
+        def observe():
+            started.set()
+            return self.store.snapshot('qwen')
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.store._owned():
+                pending = pool.submit(observe)
+                self.assertTrue(started.wait(2))
+            self.assertIsNone(pending.result(timeout=2))
+
     def test_competing_owner_cannot_send_through_same_journal(self):
         with self.store._owned():
             with self.assertRaises(BlockingIOError):

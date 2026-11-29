@@ -177,7 +177,7 @@ class ResourceHandoff:
                     if model in manager.models:
                         continue
                     known_ids = set()
-                    intent = self.initial.snapshot(model)
+                    intent = await source_call(self.initial.snapshot,model)
                     if intent is not None and intent['state'] == 'unknown' and not intent['lease_id']:
                         raise Conflict('initial allocation identity is still unknown')
                     if intent is not None and intent['state'] != 'retired' and intent['lease_id']:
@@ -210,7 +210,7 @@ class ResourceHandoff:
                     raise Conflict('provider absence unconfirmed')
                 # Retire initial/sizing intents too, including their expired
                 # hold-policy charges. This operation reconfirms backend absence.
-                if self.initial.snapshot(model) is not None:
+                if await source_call(self.initial.snapshot,model) is not None:
                     await source_call(lambda:self.initial.reconcile_absent(
                         model, confirm_absent=self._absent))
                 rows = await source_call(lambda:manager.sc.list_leases(

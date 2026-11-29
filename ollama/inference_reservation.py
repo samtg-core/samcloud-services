@@ -11,6 +11,7 @@ import fcntl
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -52,6 +53,7 @@ class InitialReservations:
         if not self.path.is_absolute() or not self.models:
             raise ValueError('absolute private journal and exact model/resource mapping required')
         self.clock = clock
+        self._thread_lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._owned() as db:
             db.executescript('''
@@ -77,24 +79,27 @@ class InitialReservations:
 
     @contextmanager
     def _owned(self):
-        descriptors = []
-        db = None
-        try:
-            for path in (str(self.path)+'.owner', self.path):
-                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                descriptors.append(fd)
-                if os.fstat(fd).st_mode & 0o077:
-                    raise PermissionError('reservation files must be private')
-            fcntl.flock(descriptors[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
-            db = sqlite3.connect(self.path, isolation_level=None)
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA synchronous=FULL')
-            yield db
-        finally:
-            if db is not None:
-                db.close()
-            for fd in reversed(descriptors):
-                os.close(fd)
+        # The live gateway has one actor shared by capacity and worker threads.
+        # Serialize those threads before taking the cross-process ownership lock.
+        with self._thread_lock:
+            descriptors = []
+            db = None
+            try:
+                for path in (str(self.path)+'.owner', self.path):
+                    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    descriptors.append(fd)
+                    if os.fstat(fd).st_mode & 0o077:
+                        raise PermissionError('reservation files must be private')
+                fcntl.flock(descriptors[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                db = sqlite3.connect(self.path, isolation_level=None)
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA synchronous=FULL')
+                yield db
+            finally:
+                if db is not None:
+                    db.close()
+                for fd in reversed(descriptors):
+                    os.close(fd)
 
     def snapshot(self, model):
         with self._owned() as db:

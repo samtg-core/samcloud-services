@@ -300,7 +300,10 @@ class ManagerCapacitySource:
                     except Conflict:
                         former=None
                     initial = getattr(manager, 'initial_reservations', None)
-                    prior_intent = initial.snapshot(model) if initial is not None else None
+                    prior_intent = (await source_call(initial.snapshot,model)
+                                    if initial is not None else None)
+                    if self.paused or epoch != self.epoch:
+                        return
                     needs_initial_retirement = (handoff is not None and former is not None and prior_intent is not None
                         and prior_intent['state'] == 'handed_off')
                     if former is not None and (former['state']!='retired' or needs_initial_retirement):
@@ -371,7 +374,9 @@ class ManagerCapacitySource:
                         initial = manager.initial_reservations
                         required = initial.required_memory(model, required)
                         pending = self.runtime.queue.supervisor.journal.pending_models(resource)
-                        saved = initial.snapshot(model)
+                        saved = await source_call(initial.snapshot,model)
+                        if self.paused or epoch != self.epoch:
+                            return
                         journal = self.runtime.queue.supervisor.journal
                         if model in pending:
                             if saved is not None and saved['state'] in ('unknown','handed_off','retiring'):
@@ -436,8 +441,12 @@ class ManagerCapacitySource:
                     verdict = cold_capacity(resource,required,
                         physical=physical,registry=registry,work_permitted=True)
                     if handoff is not None:
-                        if (verdict['reason'] == 'physical_capacity' and model in pending
-                                and initial.snapshot(model)['state'] == 'reserved'):
+                        reservation = None
+                        if verdict['reason'] == 'physical_capacity' and model in pending:
+                            reservation = await source_call(initial.snapshot,model)
+                            if self.paused or epoch != self.epoch:
+                                return
+                        if reservation is not None and reservation['state'] == 'reserved':
                             # Promoted, never handed to a provider, and the
                             # host cannot hold it: give the exact lease back
                             # now. The check above keeps it from re-staging
