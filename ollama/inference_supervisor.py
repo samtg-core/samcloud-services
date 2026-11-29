@@ -137,9 +137,8 @@ class Supervisor:
             if self.workers.get(execution_id) is done:
                 self.workers.pop(execution_id, None)
         task.add_done_callback(finished)
-        if (self.permitted_pair and self.journal.stint_policy and self.journal.stint_policy.parallel_models
-                and item['grant']['parallel_slot'] == 0):
-            self.pump(resource)
+        if self.permitted_pair and self.journal.stint_policy and self.journal.stint_policy.parallel_enabled:
+            asyncio.get_running_loop().call_soon(self.pump, resource)
         return execution_id
 
     def _wake(self, resource):

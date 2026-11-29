@@ -67,6 +67,41 @@ class ParallelAdmission(unittest.TestCase):
             self.assertEqual(self.journal.execution(eid,'seat')['state'], 'uncertain')
 
 
+class CapacityAdmission(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.journal = Arbiter(Path(temp.name) / "queue.sqlite", stint_policy=StintPolicy(capacity_parallel=True))
+        self.addCleanup(self.journal.close)
+
+    enqueue = ParallelAdmission.enqueue
+    dispatch = ParallelAdmission.dispatch
+
+    def test_admits_three_then_refills_without_the_original_primary(self):
+        a, ax = self.enqueue('a')
+        _, bx = self.enqueue('b')
+        _, cx = self.enqueue('c')
+        _, dx = self.enqueue('d')
+        self.assertEqual(ax, self.dispatch()['execution']['id'])
+        self.assertEqual(bx, self.dispatch()['execution']['id'])
+        self.assertEqual(cx, self.dispatch()['execution']['id'])
+        self.assertIsNone(self.dispatch(False))
+        self.journal.finish(ax, {'ok': True})
+        self.journal.request_release(a, 'seat')
+        self.assertEqual(dx, self.dispatch()['execution']['id'])
+
+    def test_candidate_must_fit_with_every_owner_and_cannot_skip_head(self):
+        self.enqueue('a')
+        self.enqueue('b')
+        self.enqueue('c')
+        self.enqueue('d')
+        self.dispatch()
+        self.dispatch()
+        self.assertIsNone(self.journal.dispatch_next(
+            'gpu-0', permitted_pair=lambda _, active, candidate: (active, candidate) != ('b', 'c')))
+        self.assertEqual('c', self.dispatch()['grant']['model'])
+
+
 class ParallelWorkers(unittest.IsolatedAsyncioTestCase):
     async def test_one_wake_starts_both_workers_while_their_grants_remain_owned(self):
         import asyncio
@@ -125,3 +160,28 @@ class PairCapacityEvidence(unittest.TestCase):
         source.permitted_model.return_value = True
         client._backend = lambda _: 'http://same'
         self.assertFalse(allowed())
+
+    def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from .inference_capacity_source import ManagerCapacitySource
+
+        client = SimpleNamespace(_backend=lambda model: 'http://' + model,
+                                 _model_key=lambda model: model, model_backends={'cold': 'http://cold'})
+        initial = Mock()
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-2'}
+        runtime = SimpleNamespace(manager=SimpleNamespace(ollama=client, initial_reservations=initial),
+                                  capacity=SimpleNamespace(),
+                                  settings=SimpleNamespace(stint_policy=StintPolicy(capacity_parallel=True)))
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        source.observed_residency = {
+            ('gpu', 'warm'): ('warm', SimpleNamespace(backend='ollama'), 'lease-1'),
+            ('gpu', 'cold'): ('cold', None, None),
+        }
+        source.observed_cold_reservations['gpu', 'cold'] = ('lease-2', time.time() + 60)
+        with patch('ollama.config.AUTO_EVICT', False):
+            self.assertTrue(source.permitted_pair('gpu', 'warm', 'cold'))
+            initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'different-lease'}
+            self.assertFalse(source.permitted_pair('gpu', 'warm', 'cold'))
