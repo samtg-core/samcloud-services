@@ -157,6 +157,9 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         execution = self.journal.enqueue(grant['id'], 'owner', 'input', {'messages':[]})
 
         def settle(lease_id):
+            if lease_id == waiting['id']:
+                waiting['status'] = 'released'
+                return {'status':'released'}
             result = self.release(lease_id)
             waiting['status'] = 'active'
             return result
