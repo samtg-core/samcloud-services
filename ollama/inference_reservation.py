@@ -5,12 +5,13 @@ reply or process death is unknown, never a reason to POST again. A successful
 receipt is handed to the model loader once. After that, model/residency recovery
 must reconcile the exact saved lease; this component never infers provider end.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import fcntl
 import os
 from pathlib import Path
 import sqlite3
+from threading import RLock
 import time
 import uuid
 
@@ -75,6 +76,7 @@ class InitialReservations:
         if not self.path.is_absolute() or not self.models:
             raise ValueError('absolute private journal and exact model/resource mapping required')
         self.clock = clock
+        self._thread_lock = RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._owned() as db:
             db.executescript('''
@@ -104,27 +106,33 @@ class InitialReservations:
 
     @contextmanager
     def _owned(self):
-        descriptors = []
-        db = None
-        try:
-            for path in (str(self.path)+'.owner', self.path):
-                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                descriptors.append(fd)
-                if os.fstat(fd).st_mode & 0o077:
-                    raise PermissionError('reservation files must be private')
-            fcntl.flock(descriptors[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
-            db = sqlite3.connect(self.path, isolation_level=None)
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA synchronous=FULL')
-            yield db
-        finally:
-            if db is not None:
-                db.close()
-            for fd in reversed(descriptors):
-                os.close(fd)
+        # The capacity observer and loader use this store from worker threads.
+        # Serialize their transactions before taking the cross-process fence.
+        with self._thread_lock:
+            descriptors = []
+            db = None
+            try:
+                for path in (str(self.path)+'.owner', self.path):
+                    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    descriptors.append(fd)
+                    if os.fstat(fd).st_mode & 0o077:
+                        raise PermissionError('reservation files must be private')
+                fcntl.flock(descriptors[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                db = sqlite3.connect(self.path, isolation_level=None)
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA synchronous=FULL')
+                yield db
+            finally:
+                if db is not None:
+                    db.close()
+                for fd in reversed(descriptors):
+                    os.close(fd)
 
     def snapshot(self, model):
-        with self._owned() as db:
+        # The capacity observer reads on the event loop. A read-only SQLite
+        # snapshot sees committed intent without waiting on registry I/O.
+        with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.row_factory = sqlite3.Row
             row = db.execute('SELECT * FROM initial_reservations WHERE model=?', (model,)).fetchone()
             return dict(row) if row else None
 
