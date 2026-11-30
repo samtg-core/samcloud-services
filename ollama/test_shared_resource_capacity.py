@@ -339,7 +339,11 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         unity['status']='released'
         self.rows[-1]['status']='active'
         self.physical['memory_available_mb']=50
-        await self.source.refresh(self.physical)
+        with self.assertLogs(ManagerCapacitySource.__module__, level='INFO') as receipt:
+            await self.source.refresh(self.physical)
+        self.assertEqual(len(receipt.output), 1)
+        self.assertIn(f"lease={self.rows[-1]['id']} resource=gpu model=qwen", receipt.output[0])
+        self.assertIn('reason=physical_capacity required_mb=100', receipt.output[0])
         self.assertEqual(self.rows[-1]['status'],'released')
         self.assertEqual(self.initial.snapshot('qwen')['state'],'retired')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
