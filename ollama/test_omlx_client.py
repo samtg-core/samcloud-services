@@ -89,6 +89,33 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.is_closed)
         self.assertNotIn('chat_template_kwargs', body)
 
+    async def test_mlx_serve_uses_exact_inventory_and_top_level_effort(self):
+        from ollama.omlx_client import WorkerBinding, worker_status
+
+        binding = WorkerBinding(15123, 'private', 'bound-model', 'mlx-serve')
+        paths = []
+
+        def handle(request):
+            paths.append(request.url.path)
+            self.assertEqual(request.headers['authorization'], 'Bearer private')
+            if request.method == 'GET':
+                return httpx.Response(200, json={'data': [{'id': 'bound-model'}]})
+            self.assertEqual(json.loads(request.content), {
+                'model': 'bound-model', 'reasoning_effort': 'medium', 'max_tokens': 16384,
+            })
+            return httpx.Response(200, content=b'data: [DONE]\n\n')
+
+        transport = httpx.MockTransport(handle)
+        self.assertEqual(await worker_status(binding, transport=transport), {'id': 'bound-model'})
+        async with chat(15123, 'private', 'bound-model',
+                        {'reasoning_effort': 'medium', 'max_tokens': 16384},
+                        transport=transport, protocol='mlx-serve') as response:
+            self.assertIn(b'[DONE]', await response.aread())
+        self.assertEqual(paths, ['/v1/models', '/v1/chat/completions'])
+        mismatch = httpx.MockTransport(lambda _: httpx.Response(200, json={'data': [{'id': 'wrong'}]}))
+        with self.assertRaisesRegex(ValueError, 'configured mlx-serve worker'):
+            await worker_status(binding, transport=mismatch)
+
     async def test_template_effort_requires_budget_too(self):
         with self.assertRaisesRegex(ValueError, 'positive integer max_tokens'):
             async with chat(15123, 'private', 'bound-model',

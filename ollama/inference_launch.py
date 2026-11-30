@@ -20,7 +20,8 @@ def configured_omlx_worker(path):
         if not path.is_absolute() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o022:
             raise ValueError
         config = json.loads(path.read_text())
-        if set(config) != {'model', 'inventory_model', 'port', 'command', 'key_file'}:
+        needed = {'model', 'inventory_model', 'port', 'command', 'key_file'}
+        if set(config) - {'protocol'} != needed:
             raise ValueError
         command = config['command']
         if (not isinstance(command, list) or not command
@@ -30,12 +31,17 @@ def configured_omlx_worker(path):
         key_file = Path(config['key_file'])
         if not key_file.is_absolute() or key_file.stat().st_uid != os.getuid() or key_file.stat().st_mode & 0o077:
             raise ValueError
-        binding = WorkerBinding(config['port'], key_file.read_text().strip(), config['inventory_model'])
+        binding = WorkerBinding(config['port'], key_file.read_text().strip(),
+                                config['inventory_model'], config.get('protocol', 'omlx'))
     except (OSError, TypeError, ValueError):
         raise ValueError('Invalid service-owned oMLX worker configuration') from None
     # The engine has its own authentication. Inference worker subprocesses
     # must not inherit the gateway's Samcloud identity.
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'LANG') if key in os.environ}
+    if binding.protocol == 'mlx-serve':
+        env.update(MLX_SERVE_WORKER_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    elif binding.protocol == 'splash':
+        env.update(SPLASH_API_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     return config['model'], LocalWorkerProcess(binding, command, env=env, output=None)
 
 

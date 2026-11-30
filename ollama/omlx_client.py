@@ -4,6 +4,8 @@ import json
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import os
+import signal
 
 import httpx
 
@@ -48,10 +50,13 @@ class WorkerBinding:
     port: int
     api_key: str = field(repr=False)
     model: str
+    protocol: str = 'omlx'
 
     def __post_init__(self):
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError('Missing local oMLX worker port')
+        if self.protocol not in ('omlx', 'mlx-serve', 'splash'):
+            raise ValueError('Unknown local worker protocol')
         if not self.api_key or not self.model:
             raise ValueError('Missing oMLX worker credential or model')
 
@@ -70,30 +75,53 @@ async def model_status(port, api_key, model, *, transport=None):
     return rows[0]
 
 
+async def worker_status(binding, *, transport=None):
+    if binding.protocol == 'omlx':
+        return await model_status(binding.port, binding.api_key, binding.model, transport=transport)
+    async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=10) as client:
+        response = await client.get(f'http://127.0.0.1:{binding.port}/v1/models',
+                                    headers={'Authorization': 'Bearer ' + binding.api_key})
+        response.raise_for_status()
+    rows = response.json()['data']
+    if len(rows) != 1 or rows[0]['id'] != binding.model:
+        raise ValueError(f'Expected the configured {binding.protocol} worker model')
+    return rows[0]
+
+
 @asynccontextmanager
-async def chat(port, api_key, model, request, *, transport=None, reasoning_levels=None):
+async def chat(port, api_key, model, request, *, transport=None, reasoning_levels=None, protocol='omlx'):
     """Keep the backend connection owned until the gateway finishes consuming it."""
     if type(port) is not int or not 1 <= port <= 65535 or not api_key:
         raise ValueError('Missing local oMLX backend binding')
     body = dict(request, model=model)
-    effort = body.pop('reasoning_effort', None)
-    template = dict(body.get('chat_template_kwargs') or {})
-    if effort is not None:
-        if 'reasoning_effort' in template and template['reasoning_effort'] != effort:
-            raise ValueError('Conflicting reasoning_effort values')
-        template['reasoning_effort'] = effort
-        body['chat_template_kwargs'] = template
-    effort = template.get('reasoning_effort')
-    # An oMLX model can advertise additional levels in /v1/models/status.
-    # The caller supplies that inventory from the service-owned worker.
-    if effort is not None:
-        if effort != 'none' and (type(body.get('max_tokens')) is not int or body['max_tokens'] <= 0):
-            raise ValueError('reasoning_effort requires a positive integer max_tokens')
-        if reasoning_levels is None:
-            status = await model_status(port, api_key, model, transport=transport)
-            reasoning_levels = status.get('reasoning_levels') or []
-        if not isinstance(effort, str) or effort not in reasoning_levels:
-            raise ValueError('Unsupported oMLX reasoning_effort')
+    if protocol == 'omlx':
+        effort = body.pop('reasoning_effort', None)
+        template = dict(body.get('chat_template_kwargs') or {})
+        if effort is not None:
+            if 'reasoning_effort' in template and template['reasoning_effort'] != effort:
+                raise ValueError('Conflicting reasoning_effort values')
+            template['reasoning_effort'] = effort
+            body['chat_template_kwargs'] = template
+        effort = template.get('reasoning_effort')
+        # oMLX advertises the supported levels in its private model inventory.
+        if effort is not None:
+            if effort != 'none' and (type(body.get('max_tokens')) is not int or body['max_tokens'] <= 0):
+                raise ValueError('reasoning_effort requires a positive integer max_tokens')
+            if reasoning_levels is None:
+                status = await model_status(port, api_key, model, transport=transport)
+                reasoning_levels = status.get('reasoning_levels') or []
+            if not isinstance(effort, str) or effort not in reasoning_levels:
+                raise ValueError('Unsupported oMLX reasoning_effort')
+    elif protocol == 'splash':
+        effort = body.pop('reasoning_effort', None)
+        if effort is not None:
+            template = dict(body.get('chat_template_kwargs') or {})
+            if 'reasoning_effort' in template and template['reasoning_effort'] != effort:
+                raise ValueError('Conflicting reasoning_effort values')
+            template['reasoning_effort'] = effort
+            body['chat_template_kwargs'] = template
+    elif protocol != 'mlx-serve':
+        raise ValueError('Unknown local worker protocol')
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
         async with client.stream('POST', f'http://127.0.0.1:{port}/v1/chat/completions',
                                  headers={'Authorization': 'Bearer ' + api_key}, json=body) as response:
@@ -126,7 +154,7 @@ async def capture_chat(binding, request, journal, execution_id, *, transport=Non
     capture = StreamCapture(journal, execution_id, media_type)
     body = dict(request, stream=True)
     async with chat(binding.port, binding.api_key, binding.model, body,
-                    transport=transport) as response:
+                    transport=transport, protocol=binding.protocol) as response:
         if response.headers.get('content-type', '').split(';', 1)[0].strip() != media_type:
             raise RuntimeError('Expected an oMLX event stream')
         async for chunk in response.aiter_bytes():
@@ -253,12 +281,13 @@ class LocalWorkerProcess:
         self.execution = execution
         self.process = await asyncio.create_subprocess_exec(
             *self.command, env=self.env, stdin=asyncio.subprocess.DEVNULL,
-            stdout=self.output, stderr=asyncio.subprocess.STDOUT)
+            stdout=self.output, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=self.binding.protocol == 'splash')
         for _ in range(120):
             if self.process.returncode is not None:
                 raise RuntimeError('oMLX worker exited during startup')
             try:
-                await model_status(self.binding.port, self.binding.api_key, self.binding.model)
+                await worker_status(self.binding)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 await asyncio.sleep(0.5)
                 continue
@@ -272,7 +301,10 @@ class LocalWorkerProcess:
             raise RuntimeError('Worker identity changed before stop')
         if self.process.returncode is None:
             try:
-                self.process.terminate()
+                if binding.protocol == 'splash':
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                else:
+                    self.process.terminate()
             except ProcessLookupError:
                 pass
         await self.process.wait()
@@ -281,7 +313,17 @@ class LocalWorkerProcess:
         return execution == self.execution and binding is self.binding and self.confirm_absent(binding.model)
 
     def confirm_absent(self, model):
-        return model == self.binding.model and self.process is not None and self.process.returncode is not None
+        if model != self.binding.model or self.process is None or self.process.returncode is None:
+            return False
+        if self.binding.protocol != 'splash':
+            return True
+        try:
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
 
     def settled(self, execution):
         if execution != self.execution or not self.confirm_absent(self.binding.model):
