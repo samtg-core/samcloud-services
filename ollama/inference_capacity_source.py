@@ -7,11 +7,14 @@ These are admission observations, not a guarantee of future allocation peaks.
 """
 import asyncio
 from datetime import datetime
+import logging
 import time
 
 from . import capacity
 from .inference_events import source_call
 from .inference_bootstrap import cold_capacity
+
+log = logging.getLogger(__name__)
 
 
 def _label(row):
@@ -411,7 +414,14 @@ class ManagerCapacitySource:
                             # host cannot hold it: give the exact lease back
                             # now. The check above keeps it from re-staging
                             # until the memory is there.
-                            await source_call(lambda:initial.release_unused(model))
+                            released_lease = await source_call(lambda:initial.release_unused(model))
+                            log.info(
+                                "Released unused cold reservation lease=%s resource=%s model=%s "
+                                "reason=%s required_mb=%s physical_usable_mb=%s registry_available_mb=%s",
+                                released_lease, resource, model, verdict['reason'],
+                                verdict['required_mb'], verdict['physical_usable_mb'],
+                                verdict['registry_available_mb'],
+                            )
                             if self.paused or epoch != self.epoch:
                                 return
                         if verdict['reason'] == 'physical_capacity':
