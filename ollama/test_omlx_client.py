@@ -7,6 +7,36 @@ from ollama.omlx_client import chat
 
 
 class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_distinguishes_prefill_rejection_from_ambiguous_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from ollama.inference_supervisor import BackendEnded
+        from ollama.omlx_client import PrefillMemoryRejected, QueuedWorker, WorkerBinding
+
+        message = 'oMLX prefill memory guard rejected this prompt: Prefill would require more memory'
+        for response_status, error, exc in ((400, message, PrefillMemoryRejected),
+                                            (400, 'Unknown error', httpx.HTTPStatusError),
+                                            (500, message, httpx.HTTPStatusError)):
+            with self.subTest(response_status=response_status, error=error):
+                def handle(_):
+                    return httpx.Response(response_status, json={'detail': error})
+
+                with self.assertRaises(exc):
+                    async with chat(15123, 'fixture', 'inkling', {},
+                                    transport=httpx.MockTransport(handle)):
+                        self.fail('Rejected request opened a stream')
+
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inkling')
+        lifecycle = SimpleNamespace(acquire=AsyncMock(return_value=binding), finish=AsyncMock())
+        worker = QueuedWorker('inkling', object(), lifecycle)
+        grant = {'model': 'inkling', 'active_execution': 'execution'}
+        with patch('ollama.omlx_client.capture_chat', side_effect=PrefillMemoryRejected):
+            with self.assertRaises(BackendEnded) as raised:
+                await worker.execute(grant, {'operation': 'chat', 'body': {}})
+        self.assertEqual(raised.exception.result['code'], 'prefill_memory_rejected')
+        lifecycle.finish.assert_awaited_once_with(grant, binding)
+
     async def test_tool_result_and_stream_pass_through(self):
         body = dict(model='offering', messages=[dict(role='tool', tool_call_id='call1', content='ok')],
                     tools=[dict(type='function', function=dict(name='read'))],

@@ -1,9 +1,35 @@
 """Native oMLX chat transport for the service-owned loopback worker."""
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import httpx
+
+
+class PrefillMemoryRejected(Exception):
+    """The local worker explicitly rejected this request before generation."""
+
+
+async def is_prefill_memory_rejection(response):
+    if response.status_code != 400 or response.headers.get('content-type', '').split(';', 1)[0] != 'application/json':
+        return False
+    raw = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=4096):
+        if len(raw) + len(chunk) > 8192:
+            return False
+        raw.extend(chunk)
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get('error')
+    message = error.get('message') if isinstance(error, dict) else payload.get('detail')
+    return isinstance(message, str) and message.startswith(
+        'oMLX prefill memory guard rejected this prompt: Prefill would require ')
+
 
 @dataclass(frozen=True)
 class WorkerBinding:
@@ -61,6 +87,8 @@ async def chat(port, api_key, model, request, *, transport=None, reasoning_level
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
         async with client.stream('POST', f'http://127.0.0.1:{port}/v1/chat/completions',
                                  headers={'Authorization': 'Bearer ' + api_key}, json=body) as response:
+            if await is_prefill_memory_rejection(response):
+                raise PrefillMemoryRejected()
             response.raise_for_status()
             yield response
 
@@ -117,7 +145,14 @@ class QueuedWorker:
         binding = await self.lifecycle.acquire(grant)
         if not isinstance(binding, WorkerBinding):
             raise RuntimeError('Worker admission is unconfirmed')
-        result = await capture_chat(binding, call['body'], self.journal, execution_id)
+        try:
+            result = await capture_chat(binding, call['body'], self.journal, execution_id)
+        except PrefillMemoryRejected:
+            from .inference_supervisor import BackendEnded
+
+            await self.lifecycle.finish(grant, binding)
+            raise BackendEnded({'kind': 'error', 'status': 400, 'code': 'prefill_memory_rejected',
+                                'detail': 'oMLX rejected prefill because available memory was too low'}) from None
         await self.lifecycle.finish(grant, binding)
         return result
 
