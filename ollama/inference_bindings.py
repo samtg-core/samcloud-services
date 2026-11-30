@@ -45,3 +45,22 @@ def resolve(request, directory):
     if not caller.get('owner_id') or caller['owner_id'] != policy['issuer']:
         raise HTTPException(403, 'Inference binding unavailable')
     return dict(binding=binding_id, **policy)
+
+
+def permits_direct_model(request, directory, model):
+    """Check the provider's allowlist for an ordinary authenticated caller."""
+    caller = getattr(request.state, 'caller', None)
+    if not directory or not isinstance(caller, dict) or caller.get('valid') is not True:
+        return False
+    owner_id = caller.get('owner_id')
+    if not isinstance(owner_id, str) or not re.fullmatch(r'user:[1-9][0-9]*', owner_id):
+        return False
+    try:
+        models = json.loads((Path(directory) / 'direct' / (owner_id.replace(':', '-') + '.json')).read_bytes())
+    except FileNotFoundError:
+        return False
+    except (ValueError, OSError):
+        raise HTTPException(503, 'Direct inference policy unavailable') from None
+    if not isinstance(models, list) or not all(isinstance(name, str) and name for name in models):
+        raise HTTPException(503, 'Invalid direct inference policy')
+    return model in models

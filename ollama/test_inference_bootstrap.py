@@ -175,6 +175,29 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(dict(QueueSettings.from_file(path).reservation_mb),{})
                 self.assertFalse((Path(folder)/'queue.sqlite').exists())
 
+    def test_file_loader_adds_binding_only_budgets_to_existing_sizing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'queue.json'
+            doc = dict(journal=str(Path(folder) / 'queue.sqlite'),
+                       models={'qwen': 'gpu', 'private-eval': 'gpu'},
+                       binding_required=['private-eval'], reservation_mb={'private-eval': 100})
+            path.write_text(json.dumps(doc))
+            settings = QueueSettings.from_file(path)
+            self.assertEqual(dict(settings.reservation_mb), {'private-eval': 100})
+            self.assertEqual(settings.binding_required, ('private-eval',))
+            host = service()
+            host.mgr = SimpleNamespace(sc=Mock(), durable_inference=False)
+            runtime = QueueRuntime.install(host, settings, registry_owner='owner')
+            try:
+                self.assertEqual(host.mgr.initial_reservations.required_memory('qwen', 20), 20)
+                self.assertEqual(host.mgr.initial_reservations.required_memory('private-eval', 20), 100)
+                host.mgr.sc.request_lease.assert_not_called()
+            finally:
+                runtime.queue.supervisor.close()
+            path.write_text(json.dumps(dict(doc, reservation_mb={'qwen': 100})))
+            with self.assertRaises(ValueError):
+                QueueSettings.from_file(path)
+
     def test_file_loader_pins_between_request_grace_not_a_compute_deadline(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'queue.json'
@@ -297,6 +320,27 @@ class ColdCapacityTests(unittest.TestCase):
             registry={'id':'gpu','allocation_mode':'shared','available_memory_mb':100000,'leases':[]})
         self.assertEqual(result['state'],'unavailable')
         self.assertEqual(result['reason'],'physical_capacity')
+
+    def test_opted_in_locked_envelope_preserves_registry_and_wired_limits(self):
+        physical = {'memory_available_mb': 22149, 'memory_total_mb': 36864}
+        registry = {'id': 'gpu', 'allocation_mode': 'shared',
+                    'available_memory_mb': 36864, 'leases': []}
+        locked = {'wired_limit_bytes': 35020 * 2**20, 'kernel_wired_bytes': 3289 * 2**20,
+                  'device_inuse_bytes': 545 * 2**20}
+
+        def decide(locked_memory, inventory=registry):
+            return cold_capacity('gpu', 30720, physical=physical, registry=inventory,
+                                 work_permitted=True, locked_memory=locked_memory)
+
+        self.assertEqual(decide(None)['reason'], 'physical_capacity')
+        self.assertEqual(decide(locked)['state'], 'available')
+        self.assertEqual(decide(locked, registry | {'available_memory_mb': 30719})['reason'],
+                         'registry_capacity')
+        self.assertEqual(decide(locked | {'wired_limit_bytes': 30719 * 2**20})['reason'],
+                         'physical_capacity')
+        self.assertEqual(decide(locked | {'device_inuse_bytes': 3000 * 2**20})['reason'],
+                         'physical_capacity')
+        self.assertEqual(decide(locked | {'device_inuse_bytes': None})['state'], 'unknown')
 
     def test_exclusive_owner_and_foreign_or_partial_resource_never_permit(self):
         base = {'id':'gpu','allocation_mode':'shared','available_memory_mb':10000,'leases':[]}
