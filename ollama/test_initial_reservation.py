@@ -1,4 +1,5 @@
 """Initial allocation intent survives lost replies; no provider/network live."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import closing
 import sqlite3
@@ -341,6 +342,15 @@ class InitialReservation(unittest.TestCase):
                 with self.assertRaises(Conflict):
                     store.reserve(state, resource='gpu', service_id='service', memory_mb=200, ttl_seconds=3600)
                 self.client.request_lease.assert_not_called()
+
+    def test_capacity_snapshot_can_read_while_reservation_writer_holds_fence(self):
+        self.reserve()
+        with ThreadPoolExecutor(1) as worker:
+            with self.store._owned():
+                observed = worker.submit(self.store.snapshot, 'qwen').result(2)
+                self.assertEqual(observed['lease_id'], 'exact')
+                self.assertEqual(observed['state'], 'handed_off')
+        self.client.request_lease.assert_called_once()
 
     def test_competing_owner_cannot_send_through_same_journal(self):
         with self.store._owned():
