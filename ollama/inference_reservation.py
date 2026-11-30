@@ -8,6 +8,7 @@ must reconcile the exact saved lease; this component never infers provider end.
 from contextlib import closing, contextmanager
 from datetime import datetime
 import fcntl
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -16,6 +17,8 @@ import time
 import uuid
 
 from .inference_arbiter import CapacityDeferred, Conflict, required
+
+log = logging.getLogger(__name__)
 
 
 def needs_settlement(receipt):
@@ -427,5 +430,11 @@ class InitialReservations:
                     raise Conflict('lease release outcome unknown; reconcile same saved ID') from None
                 if not isinstance(receipt, dict) or receipt.get('status') not in ('released', 'cancelled', 'settled'):
                     raise Conflict('lease release is not confirmed')
+                log.info(
+                    "Reconciled absent provider reservation lease=%s resource=%s model=%s "
+                    "intent_state=%s previous_lease_status=%s release_status=%s",
+                    row['lease_id'], row['resource'], model, row['state'],
+                    lease['status'], receipt['status'],
+                )
             db.execute("UPDATE initial_reservations SET state='retired' WHERE model=?", (model,))
             return {'lease_id':row['lease_id'], 'state':'retired'}
