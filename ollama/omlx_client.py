@@ -1,6 +1,7 @@
 """Native oMLX chat transport for the service-owned loopback worker."""
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -11,24 +12,33 @@ class PrefillMemoryRejected(Exception):
     """The local worker explicitly rejected this request before generation."""
 
 
-async def is_prefill_memory_rejection(response):
+class ContextLengthRejected(Exception):
+    """The local worker rejected a prompt above its context ceiling."""
+
+
+async def raise_known_rejection(response):
     if response.status_code != 400 or response.headers.get('content-type', '').split(';', 1)[0] != 'application/json':
-        return False
+        return
     raw = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=4096):
         if len(raw) + len(chunk) > 8192:
-            return False
+            return
         raw.extend(chunk)
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeError):
-        return False
+        return
     if not isinstance(payload, dict):
-        return False
+        return
     error = payload.get('error')
     message = error.get('message') if isinstance(error, dict) else payload.get('detail')
-    return isinstance(message, str) and message.startswith(
-        'oMLX prefill memory guard rejected this prompt: Prefill would require ')
+    if not isinstance(message, str):
+        return
+    if message.startswith('oMLX prefill memory guard rejected this prompt: Prefill would require '):
+        raise PrefillMemoryRejected()
+    match = re.fullmatch(r'Prompt is too long: ([0-9]+) tokens > ([0-9]+) maximum context length', message)
+    if match and int(match[1]) > int(match[2]) > 0:
+        raise ContextLengthRejected()
 
 
 @dataclass(frozen=True)
@@ -87,8 +97,7 @@ async def chat(port, api_key, model, request, *, transport=None, reasoning_level
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
         async with client.stream('POST', f'http://127.0.0.1:{port}/v1/chat/completions',
                                  headers={'Authorization': 'Bearer ' + api_key}, json=body) as response:
-            if await is_prefill_memory_rejection(response):
-                raise PrefillMemoryRejected()
+            await raise_known_rejection(response)
             response.raise_for_status()
             yield response
 
@@ -147,12 +156,15 @@ class QueuedWorker:
             raise RuntimeError('Worker admission is unconfirmed')
         try:
             result = await capture_chat(binding, call['body'], self.journal, execution_id)
-        except PrefillMemoryRejected:
+        except (PrefillMemoryRejected, ContextLengthRejected) as error:
             from .inference_supervisor import BackendEnded
 
             await self.lifecycle.finish(grant, binding)
-            raise BackendEnded({'kind': 'error', 'status': 400, 'code': 'prefill_memory_rejected',
-                                'detail': 'oMLX rejected prefill because available memory was too low'}) from None
+            if isinstance(error, ContextLengthRejected):
+                code, detail = 'context_length_exceeded', 'oMLX rejected a prompt above its context limit'
+            else:
+                code, detail = 'prefill_memory_rejected', 'oMLX rejected prefill because available memory was too low'
+            raise BackendEnded({'kind': 'error', 'status': 400, 'code': code, 'detail': detail}) from None
         await self.lifecycle.finish(grant, binding)
         return result
 

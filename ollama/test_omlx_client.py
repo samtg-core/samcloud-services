@@ -12,10 +12,11 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
 
         from ollama.inference_supervisor import BackendEnded
-        from ollama.omlx_client import PrefillMemoryRejected, QueuedWorker, WorkerBinding
+        from ollama.omlx_client import ContextLengthRejected, PrefillMemoryRejected, QueuedWorker, WorkerBinding
 
         message = 'oMLX prefill memory guard rejected this prompt: Prefill would require more memory'
         for response_status, error, exc in ((400, message, PrefillMemoryRejected),
+                                            (400, 'Prompt is too long: 66205 tokens > 65536 maximum context length', ContextLengthRejected),
                                             (400, 'Unknown error', httpx.HTTPStatusError),
                                             (500, message, httpx.HTTPStatusError)):
             with self.subTest(response_status=response_status, error=error):
@@ -35,6 +36,12 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(BackendEnded) as raised:
                 await worker.execute(grant, {'operation': 'chat', 'body': {}})
         self.assertEqual(raised.exception.result['code'], 'prefill_memory_rejected')
+        lifecycle.finish.assert_awaited_once_with(grant, binding)
+        lifecycle.finish.reset_mock()
+        with patch('ollama.omlx_client.capture_chat', side_effect=ContextLengthRejected):
+            with self.assertRaises(BackendEnded) as raised:
+                await worker.execute(grant, {'operation': 'chat', 'body': {}})
+        self.assertEqual(raised.exception.result['code'], 'context_length_exceeded')
         lifecycle.finish.assert_awaited_once_with(grant, binding)
 
     async def test_tool_result_and_stream_pass_through(self):
