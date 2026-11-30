@@ -93,6 +93,23 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.status_code, 401)
         self.assertEqual(self.entered, [])
 
+    async def test_direct_model_allowlist_uses_verified_identity(self):
+        self.binding_required.add('qwen')
+        directory = Path(self.temp.name) / 'direct'
+        directory.mkdir()
+        (directory / 'user-100.json').write_text(json.dumps(['qwen']))
+        identity = {'username': 'runtime', 'owner_id': 'user:100', 'valid': True}
+        path = '/v1/inference/grants'
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            allowed = await self.client.post(path, json=dict(model='qwen', key='allowed'))
+            self.assertEqual(allowed.status_code, 202, allowed.text)
+            self.assertEqual(allowed.json()['owner'], 'runtime')
+            self.assertNotIn('runtime_binding', allowed.json())
+            identity['owner_id'] = 'user:101'
+            denied = await self.client.post(path, json=dict(model='qwen', key='denied'))
+            self.assertEqual(denied.status_code, 403)
+
     async def test_restricted_offering_requires_a_binding_for_that_model(self):
         self.binding_required.add('qwen')
         path = '/v1/inference/grants'

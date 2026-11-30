@@ -5,11 +5,13 @@ validation are injected by the service, never supplied by a consumer. HTTP
 requests return promptly; they do not own the worker or its inference lifetime.
 """
 import json
+import os
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .inference_bindings import permits_direct_model
 from .inference_arbiter import Conflict, NotFound, LifecycleStale
 
 
@@ -97,7 +99,12 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         identity = owner(request)
         resource, model = invoke(resolve_model, body.model)
         binding = getattr(request.state, 'inference_binding', None)
-        if (binding and model not in binding['models']) or (binding is None and model in binding_required):
+        if binding is not None:
+            permitted = model in binding['models']
+        else:
+            permitted = model not in binding_required or permits_direct_model(
+                request, os.environ.get('SC_INFERENCE_BINDINGS_DIRECTORY'), model)
+        if not permitted:
             raise HTTPException(403, 'Model outside inference binding')
         attribution = {k: binding[k] for k in ('issuer', 'subject_id', 'binding')} if binding else None
         grant = invoke(lambda: supervisor.journal.submit(identity, body.key, resource, model,
