@@ -140,7 +140,7 @@ async def capture_chat(binding, request, journal, execution_id, *, transport=Non
 
     if not request.get('stream'):
         async with chat(binding.port, binding.api_key, binding.model, dict(request, stream=False),
-                        transport=transport) as response:
+                        transport=transport, protocol=binding.protocol) as response:
             await response.aread()
             body = response.json()
         choices = body.get('choices') if isinstance(body, dict) else None

@@ -27,6 +27,32 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, 'JSON completion is unconfirmed'):
                     await call
 
+    async def test_non_streaming_completion_uses_bound_worker_protocol(self):
+        from ollama.omlx_client import WorkerBinding, capture_chat
+
+        payload = {'choices': [{'message': {'role': 'assistant', 'content': 'summary'},
+                                'finish_reason': 'stop'}]}
+        for protocol in ('splash', 'mlx-serve'):
+            with self.subTest(protocol=protocol):
+                binding = WorkerBinding(port=15123, api_key='fixture', model='inkling',
+                                        protocol=protocol)
+
+                def handle(request):
+                    self.assertEqual((request.method, request.url.path),
+                                     ('POST', '/v1/chat/completions'))
+                    expected = {'model': 'inkling', 'stream': False}
+                    if protocol == 'splash':
+                        expected['chat_template_kwargs'] = {'reasoning_effort': 'low'}
+                    else:
+                        expected['reasoning_effort'] = 'low'
+                    self.assertEqual(json.loads(request.content), expected)
+                    return httpx.Response(200, json=payload)
+
+                result = await capture_chat(
+                    binding, {'stream': False, 'reasoning_effort': 'low'}, None, 'execution',
+                    transport=httpx.MockTransport(handle))
+                self.assertEqual(result, {'kind': 'json', 'body': payload})
+
     async def test_worker_distinguishes_prefill_rejection_from_ambiguous_failure(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

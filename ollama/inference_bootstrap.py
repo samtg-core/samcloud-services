@@ -533,7 +533,8 @@ class QueueRuntime:
             self.manager.sc)
         try:
             binding = ManagerResidency(self.manager,actor,self.settings.models,ttl_seconds=LEASE_TTL,
-                                      require_size=frozenset(self.settings.reservation_mb))
+                                      require_size=(frozenset(self.settings.reservation_mb)
+                                                    if self.settings.exclusive_models else True))
             source = ManagerCapacitySource(self,binding,work_permitted=work_permitted)
         except BaseException:
             actor.close()
