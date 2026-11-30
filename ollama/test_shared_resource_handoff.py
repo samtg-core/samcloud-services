@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from .inference_bootstrap import CapacityEvents
 from .inference_reservation import InitialReservations
-from .inference_arbiter import Arbiter
+from .inference_arbiter import Arbiter, CapacityDeferred
 from .inference_shared_resource import ResourceHandoff, cold_vision_absent
 
 
@@ -129,6 +129,44 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         self.assertIn('lease=owned resource=gpu model=qwen intent_state=reserved', logs.output[0])
         self.client.release_lease.assert_called_once_with('owned')
         self.manager.unload.assert_not_called()
+        self.assertEqual(self.journal.execution(execution['id'], 'owner')['state'], 'queued')
+
+    async def test_internal_hold_cleanup_preserves_waiting_reservation(self):
+        waiting = dict(self.row, id='waiting', status='queued')
+        self.client.list_leases = lambda **_: [dict(self.row), dict(waiting)]
+        self.client.get_resource = lambda _: dict(
+            id='gpu', expiry_policy='hold', leases=[waiting],
+            unsettled=[{'lease_id':'owned', 'service_id':'model-service'}],
+        )
+        models = {'qwen':'gpu', 'inkling':'gpu'}
+        initial = InitialReservations(self.root/'both.sqlite', self.client,
+            registry_owner='owner', service_id='model-service', models=models)
+        initial.reserve('qwen', resource='gpu', service_id='model-service',
+                        memory_mb=100, ttl_seconds=3600)
+        self.client.request_lease.return_value = {
+            'status_code':202, 'lease_id':'waiting', 'status':'queued',
+        }
+        with self.assertRaises(CapacityDeferred):
+            initial.stage('inkling', resource='gpu', service_id='model-service',
+                          memory_mb=100, ttl_seconds=3600)
+        self.assertEqual(initial.snapshot('inkling')['state'], 'queued')
+        self.manager.initial_reservations = initial
+        self.runtime.settings.models = models
+        self.row.update(status='expired', expiry_reason='ttl_expired')
+        grant = self.journal.submit('owner', 'waiting', 'gpu', 'inkling')
+        execution = self.journal.enqueue(grant['id'], 'owner', 'input', {'messages':[]})
+
+        def settle(lease_id):
+            result = self.release(lease_id)
+            waiting['status'] = 'active'
+            return result
+
+        self.client.release_lease.side_effect = settle
+        self.actor = ResourceHandoff(self.runtime)
+        self.assertEqual((await self.actor.begin())['phase'], 'idle')
+        self.client.release_lease.assert_called_once_with('owned')
+        self.assertEqual(initial.snapshot('inkling')['lease_id'], 'waiting')
+        self.assertEqual(waiting['status'], 'active')
         self.assertEqual(self.journal.execution(execution['id'], 'owner')['state'], 'queued')
 
     async def test_live_manager_vision_never_uses_cold_absence_override(self):
