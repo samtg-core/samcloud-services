@@ -110,6 +110,18 @@ async def capture_chat(binding, request, journal, execution_id, *, transport=Non
     """
     from .inference_gateway import StreamCapture
 
+    if not request.get('stream'):
+        async with chat(binding.port, binding.api_key, binding.model, dict(request, stream=False),
+                        transport=transport) as response:
+            await response.aread()
+            body = response.json()
+        choices = body.get('choices') if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices or any(
+                not isinstance(choice, dict) or not isinstance(choice.get('message'), dict)
+                or choice.get('finish_reason') is None for choice in choices):
+            raise RuntimeError('oMLX JSON completion is unconfirmed')
+        return {'kind': 'json', 'body': body}
+
     media_type = 'text/event-stream'
     capture = StreamCapture(journal, execution_id, media_type)
     body = dict(request, stream=True)

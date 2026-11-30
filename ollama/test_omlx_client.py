@@ -7,6 +7,26 @@ from ollama.omlx_client import chat
 
 
 class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_non_streaming_completion_keeps_json_result_mode(self):
+        from ollama.omlx_client import WorkerBinding, capture_chat
+
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inkling')
+        payload = {'choices': [{'message': {'role': 'assistant', 'content': 'summary'},
+                                'finish_reason': 'stop'}]}
+
+        def handle(request):
+            self.assertIs(json.loads(request.content)['stream'], False)
+            return httpx.Response(200, json=payload if confirmed else {'choices': []})
+
+        for confirmed in (True, False):
+            call = capture_chat(binding, {'stream': False}, None, 'execution',
+                                transport=httpx.MockTransport(handle))
+            if confirmed:
+                self.assertEqual(await call, {'kind': 'json', 'body': payload})
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'JSON completion is unconfirmed'):
+                    await call
+
     async def test_worker_distinguishes_prefill_rejection_from_ambiguous_failure(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
@@ -115,7 +135,7 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
                 transport = httpx.MockTransport(lambda _: httpx.Response(
                     200, headers={'content-type': 'text/event-stream'},
                     content=wire.encode()))
-                call = capture_chat(binding, {}, journal, 'execution', transport=transport)
+                call = capture_chat(binding, {'stream': True}, journal, 'execution', transport=transport)
                 if error:
                     with self.assertRaisesRegex(RuntimeError, error):
                         await call
