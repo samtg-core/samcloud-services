@@ -173,6 +173,7 @@ class ResourceHandoff:
                 # An expired owner can outlive manager inventory or a restart.
                 # Recover ONLY exact pointers already in this service's journals,
                 # never a latest identity-wide lease or a similar byte count.
+                pending = set(self.runtime.queue.supervisor.journal.pending_models(self.resource))
                 for model in self.runtime.settings.models:
                     if model in manager.models:
                         continue
@@ -195,7 +196,15 @@ class ResourceHandoff:
                         if len(found) != 1 or type(found[0].get('memory_mb')) is not int:
                             raise Conflict('journaled physical allocation unknown')
                         allocation = {'model':model,'lease_id':lease_id,'memory_mb':found[0]['memory_mb']}
-                        self._exact(rows, allocation)
+                        row = self._exact(rows, allocation)
+                        # An internal residency cleanup can promote a waiting
+                        # reservation while it is draining. Leave that demand
+                        # in the registry's original position.
+                        if (foreign is None and model in pending and intent is not None
+                                and intent['lease_id'] == lease_id
+                                and intent['state'] in ('queued', 'reserved')
+                                and row['status'] in ('queued', 'active')):
+                            continue
                         allocations.append(allocation)
                 # Save exact IDs BEFORE unloading can erase manager inventory.
                 self._save('unloading', contender=foreign['id'] if foreign else None, allocations=allocations)
