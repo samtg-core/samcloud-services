@@ -110,6 +110,27 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         self.client.release_lease.assert_not_called()
         self.manager.unload.assert_not_called()
 
+    async def test_handoff_logs_release_of_promoted_reservation_before_dispatch(self):
+        self.manager.initial_reservations = InitialReservations(
+            self.root/'staged.sqlite', self.client, registry_owner='owner',
+            service_id='model-service', models={'qwen':'gpu'},
+        )
+        initial = self.manager.initial_reservations
+        initial.stage('qwen', resource='gpu', service_id='model-service',
+                      memory_mb=100, ttl_seconds=3600)
+        self.assertEqual(initial.snapshot('qwen')['state'], 'reserved')
+        self.models.clear()
+        self.running = []
+        grant = self.journal.submit('owner', 'waiting', 'gpu', 'qwen')
+        execution = self.journal.enqueue(grant['id'], 'owner', 'input', {'messages':[]})
+        self.actor = ResourceHandoff(self.runtime)
+        with self.assertLogs('ollama.inference_reservation', level='INFO') as logs:
+            self.assertEqual((await self.actor.begin())['phase'], 'idle')
+        self.assertIn('lease=owned resource=gpu model=qwen intent_state=reserved', logs.output[0])
+        self.client.release_lease.assert_called_once_with('owned')
+        self.manager.unload.assert_not_called()
+        self.assertEqual(self.journal.execution(execution['id'], 'owner')['state'], 'queued')
+
     async def test_live_manager_vision_never_uses_cold_absence_override(self):
         from .manager import VLM_MODELS
         vision = next(iter(VLM_MODELS.values()))['default']
