@@ -473,3 +473,43 @@ class NativeProcessGroupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [True])
         self.assertIsNone(worker.process)
         self.assertIsNone(lifecycle.resident)
+
+
+class RestartAbsenceTest(unittest.TestCase):
+    """A fresh gateway has no handle on a worker an earlier generation started."""
+
+    def worker(self, port, command):
+        from ollama.omlx_client import LocalWorkerProcess, WorkerBinding
+        binding = WorkerBinding(port=port, api_key='fixture', model='inventory', protocol='splash')
+        return LocalWorkerProcess(binding, command, env={}, output=None)
+
+    def free_port(self):
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            return probe.getsockname()[1]
+
+    def test_absent_only_when_no_listener_and_no_worker_process(self):
+        import socket
+        import subprocess
+        port = self.free_port()
+        worker = self.worker(port, ['/nonexistent/samcloud-worker-bin', 'serve'])
+        self.assertTrue(worker.confirm_absent('inventory'))
+        self.assertFalse(worker.confirm_absent('other-model'))
+
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', port))
+            listener.listen()
+            self.assertFalse(worker.confirm_absent('inventory'))
+
+        sleeper = subprocess.Popen(['/bin/sleep', '30'])
+        try:
+            self.assertFalse(self.worker(port, ['/bin/sleep', '60']).confirm_absent('inventory'))
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def test_an_owned_execution_without_a_process_is_never_observed_absent(self):
+        worker = self.worker(self.free_port(), ['/nonexistent/samcloud-worker-bin'])
+        worker.execution = 'starting'
+        self.assertFalse(worker.confirm_absent('inventory'))
