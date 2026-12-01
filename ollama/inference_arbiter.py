@@ -870,11 +870,58 @@ class Arbiter:
                                   (owner, grant_key)).fetchone()
             if row is None:
                 raise NotFound()
-            latest = self.db.execute('SELECT client_key FROM executions WHERE grant_id=? '
+            latest = self.db.execute('SELECT id,client_key,state FROM executions WHERE grant_id=? '
                                      'ORDER BY rowid DESC LIMIT 1', (row['id'],)).fetchone()
             if latest is None or latest['client_key'] != expected_call_key:
                 raise LifecycleStale('lifecycle event does not name the current call boundary')
+            grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+            if (grace is not None and row['state'] == 'granted' and row['lifetime'] == 'work_session'
+                    and not row['active_execution'] and not row['release_requested']
+                    and latest['state'] == 'complete' and self._ended_with_tool_calls(latest['id'])):
+                # The model asked for tools, so this turn is not over. A tool
+                # waiting on another service (an image job, sc-queue-wait) is a
+                # tool round like any other: the turn keeps the device for the
+                # idle grace, then hands off as usual. Yielding at once sent the
+                # turn to the back of the queue even when the tool returned in a
+                # second (ticket 1192, Obelisk 2026-12-01 21:56).
+                return dict(row)
             return self._request_yield(row)
+
+    def _ended_with_tool_calls(self, execution_id):
+        """True only when the saved terminal output affirmatively ended in tool calls."""
+        row = self.db.execute('SELECT result FROM executions WHERE id=?', (execution_id,)).fetchone()
+        documents = []
+        try:
+            result = json.loads(row['result']) if row and row['result'] else None
+        except (TypeError, ValueError):
+            result = None
+        if isinstance(result, dict):
+            documents.append(result)
+        for (data,) in self.db.execute("SELECT data FROM execution_events WHERE execution_id=? "
+                                       "AND kind='terminal' ORDER BY seq", (execution_id,)):
+            for line in str(data).splitlines():
+                line = line.strip()
+                if not line.startswith('data:'):
+                    continue
+                try:
+                    documents.append(json.loads(line[5:].strip()))
+                except ValueError:
+                    continue
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            message = document.get('message')
+            if isinstance(message, dict) and message.get('tool_calls'):
+                return True
+            for choice in document.get('choices') or ():
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get('finish_reason') == 'tool_calls':
+                    return True
+                message = choice.get('message')
+                if isinstance(message, dict) and message.get('tool_calls'):
+                    return True
+        return False
 
     def request_yield(self, grant_id, owner):
         """A long external tool may yield preference without canceling its job.

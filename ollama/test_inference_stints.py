@@ -2,6 +2,7 @@
 import asyncio
 import concurrent.futures
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -94,6 +95,71 @@ class StintJournal(unittest.TestCase):
         self.a.yield_by_key('creative', first['client_key'], 'second')
         self.assertEqual(self.a.get(first['id'], 'creative')['yield_requested'], 1)
         self.assertIsNone(self.a.dispatch_next('gpu'))
+
+    def finish_with(self, *, stream_finish=None, result=None):
+        item = self.a.dispatch_next('gpu')
+        self.assertIsNotNone(item)
+        execution = item['execution']['id']
+        if stream_finish is not None:
+            chunk = {'choices': [{'index': 0, 'delta': {}, 'finish_reason': stream_finish}]}
+            self.a.append_event(execution, 'data: %s\n\n' % json.dumps(chunk), terminal=True)
+            self.a.append_event(execution, 'data: [DONE]\n\n', terminal=True)
+        self.a.finish(execution, result if result is not None else {'kind': 'stream'})
+        return item
+
+    def test_mid_turn_lifecycle_yield_is_a_tool_round_not_a_handoff(self):
+        # Obelisk 2026-12-01 21:56: image_service_generate returned in a second,
+        # but its lifecycle yield sent Creative behind a full turn for 1226 s.
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.now += 1
+        held = self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual(held['state'], 'granted')
+        self.assertEqual(self.a.get(first['id'], 'creative')['yield_requested'], 0)
+        self.assertIsNone(self.a.dispatch_next('gpu'))  # nothing ready: no handoff
+        self.a.enqueue(first['id'], 'creative', 'two', {})
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], first['id'])
+        self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
+
+    def test_non_streamed_tool_call_result_is_also_mid_turn(self):
+        first, _ = self.queued()
+        self.queued('assistant')
+        self.finish_with(result={'choices': [{'message': {'role': 'assistant', 'tool_calls': [{'id': 'c1'}]},
+                                              'finish_reason': 'tool_calls'}]})
+        self.assertEqual(self.a.yield_by_key('creative', first['client_key'], 'one')['state'], 'granted')
+
+    def test_mid_turn_external_wait_still_hands_off_after_the_grace(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.now += 301
+        item = self.a.dispatch_next('gpu')
+        self.assertEqual(item['grant']['id'], other['id'])
+        self.assertEqual(self.a.get(first['id'], 'creative')['handoff_reason'], 'idle_grace')
+
+    def test_turn_end_lifecycle_yield_still_hands_off_at_once(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='stop')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+        self.assertEqual(self.a.get(first['id'], 'creative')['handoff_reason'], 'explicit_yield')
+
+    def test_unknown_output_keeps_the_existing_yield(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish()  # {'answer': 'done'}: no finish reason saved
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
+    def test_explicit_grant_yield_is_unchanged_mid_turn(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.request_yield(first['id'], 'creative')  # a consumer's deliberate yield
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
 
     def test_dependency_handoff_commits_with_auxiliary_and_replay_does_not_yield_again(self):
         parent, _ = self.queued()
