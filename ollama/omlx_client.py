@@ -43,6 +43,9 @@ async def raise_known_rejection(response):
         return
     if message.startswith('oMLX prefill memory guard rejected this prompt: Prefill would require '):
         raise PrefillMemoryRejected()
+    if (isinstance(error, dict) and error.get('code') == 'context_length_exceeded'
+            and message == 'prompt exceeds the context window'):
+        raise ContextLengthRejected()  # Splash (server/errors.py ContextLengthError)
     match = re.fullmatch(r'Prompt is too long: ([0-9]+) tokens > ([0-9]+) maximum context length', message)
     if match and int(match[1]) > int(match[2]) > 0:
         raise ContextLengthRejected()
