@@ -538,7 +538,8 @@ class ManagerCapacitySource:
                                 handoff.begin()
                                 return
                             from .inference_arbiter import CapacityDeferred
-                            from .inference_reservation import ReservationExceedsCapacity, matches_claim
+                            from .inference_reservation import (ReservationExceedsCapacity,
+                                SavedReservationEnded, matches_claim)
                             from .manager import LEASE_TTL
                             if saved is None or saved['state'] not in ('queued','reserved'):
                                 # No reservation for bytes this host cannot hold.
@@ -561,6 +562,13 @@ class ManagerCapacitySource:
                             except ReservationExceedsCapacity:
                                 publish('unavailable', 'reservation_exceeds_capacity')
                                 continue
+                            except SavedReservationEnded:
+                                # The saved lease ended outside this process (an
+                                # admin release, a settled TTL expiry). The handoff
+                                # retires that exact id after fresh absence; the
+                                # next refresh stages a new place in line.
+                                handoff.begin()
+                                return
                             except CapacityDeferred:
                                 # The lease waits in the resource queue. Say
                                 # whose leases hold the memory, from the same
