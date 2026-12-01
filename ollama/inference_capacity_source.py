@@ -16,6 +16,11 @@ from .inference_bootstrap import cold_capacity
 
 log = logging.getLogger(__name__)
 
+# Unavailability that freeing an idle resident worker on the same resource can cure.
+CAPACITY_BLOCKED = frozenset({'physical_capacity', 'registry_queued', 'registry_capacity',
+                              'exclusive_holder', 'host_headroom',
+                              'device_usage_exceeds_reservation'})
+
 
 def _label(row):
     who = str(row.get('service_id') or row.get('agent_id') or 'another holder')
@@ -63,6 +68,83 @@ class ManagerCapacitySource:
             runtime.queue.supervisor.permitted_model = self.permitted_model
 
             runtime.queue.supervisor.permitted_pair = self.permitted_pair
+            from .omlx_client import QueuedWorker
+            for model, provider in getattr(runtime.queue, 'providers', {}).items():
+                if isinstance(provider, QueuedWorker):
+                    provider.lifecycle.on_resident = (
+                        lambda model=model: self.native_resident(model))
+
+    def native_lifecycles(self, resource):
+        settings = getattr(self.runtime, 'settings', None)
+        for model, target in (getattr(settings, 'models', None) or {}).items():
+            lifecycle = self.native_lifecycle(model) if target == resource else None
+            if lifecycle is not None:
+                yield model, lifecycle
+
+    def turn_hold(self, resource):
+        """Whether this gateway's turn still holds the resource.
+
+        The queue holds the lease for a turn: every call, tool round and
+        dependency (compaction, vision) until the turn yields, is released or
+        its stint idle grace lapses. In-flight provider work always holds.
+        Keep-alive residency alone does not: once no turn holds the device, a
+        queued foreign service may take it.
+        """
+        manager = self.runtime.manager
+        models = self.runtime.settings.models
+        if any(getattr(mm, 'in_flight', 0) > 0 for name, mm in manager.models.items()
+               if models.get(name, resource) == resource):
+            return True
+        if any(lifecycle.active for _, lifecycle in self.native_lifecycles(resource)):
+            return True
+        queue = getattr(self.runtime, 'queue', None)
+        if queue is None:
+            return False
+        if getattr(queue, 'held_claims', None):
+            return True
+        return queue.supervisor.journal.turn_held(resource)
+
+    def native_resident(self, model):
+        """A native worker just went idle-resident after a confirmed call.
+
+        Publish that before the supervisor pumps: the stale active state would
+        otherwise read as lost capacity and requeue the owner's grant
+        (capacity_changed) between two calls of the same turn.
+        """
+        resource = self.runtime.settings.models.get(model)
+        native = self.native_lifecycle(model)
+        if (self.paused or resource is None or native is None or native.resident is None
+                or self.last_model.get((resource, model), {}).get('reason') != 'native_worker_active'):
+            return
+        lease, expiry, _ = self.native_leases.get((resource, model), (None, None, None))
+        if lease != native.resident.lease or expiry is None or expiry <= time.time():
+            return
+        self.native_leases[resource, model] = (lease, expiry, None)
+        self.observed_residency[resource, model] = (model, None, None)
+        self.publish(resource, 'available', 'native_worker_resident', model=model)
+
+    def release_idle_for_blocked_demand(self, resource):
+        """Retire idle resident native workers when another model of ours waits on capacity.
+
+        A held turn keeps its worker unless the blocked model is that turn's
+        own dependency (a vision or compaction child cannot wait on its parent).
+        """
+        residents = [(model, lifecycle) for model, lifecycle in self.native_lifecycles(resource)
+                     if lifecycle.resident is not None]
+        if not residents:
+            return
+        journal = self.runtime.queue.supervisor.journal
+        pending = set(journal.pending_models(resource))
+        blocked = {name for name in pending
+                   if self.last_model.get((resource, name), {}).get('state') == 'unavailable'
+                   and self.last_model[resource, name].get('reason') in CAPACITY_BLOCKED}
+        if not blocked:
+            return
+        if self.turn_hold(resource):
+            blocked &= set(journal.dependency_models(resource))
+        for model, lifecycle in residents:
+            if blocked - {model}:
+                lifecycle.request_release('capacity_for_other_model')
 
     def native_lifecycle(self, model):
         from .omlx_client import QueuedWorker
@@ -100,7 +182,9 @@ class ManagerCapacitySource:
                 and incumbent.active.get(execution) == (lease, worker.binding)
                 and worker.execution == execution and worker.process is not None
                 and worker.process.returncode is None and not candidate.active
-                and candidate.worker.execution is None
+                and (candidate.worker.execution is None
+                     or (getattr(candidate, 'resident', None) is not None
+                         and candidate.worker.execution == candidate.resident.execution))
                 and worker.binding.port != candidate.worker.binding.port)
 
     def permitted_pair(self, resource, first, second):
@@ -168,6 +252,14 @@ class ManagerCapacitySource:
             return False
         if any(value is None for value in boundaries):
             return None
+        native = self.native_lifecycle(model)
+        reason = self.last_model.get(key, {}).get('reason')
+        if native is not None and reason in ('native_worker_active', 'native_worker_resident'):
+            # Ownership was confirmed by the last observation; residency is live state.
+            if native.resident is not None:
+                return True if native.resident_ready() else None
+            if reason == 'native_worker_resident':
+                return False if native.active else None
         state = self.last_model.get(key,{}).get('state')
         if state == 'unavailable':
             return False
@@ -281,7 +373,10 @@ class ManagerCapacitySource:
                     foreign = handoff._foreign(registry)  # verifies hold policy and snapshot scope
                     own_debt = any(row.get('service_id') == handoff.initial.service for row in
                                    registry.get('unsettled', []) if isinstance(row, dict))
-                    if (foreign is not None and manager.models) or own_debt:
+                    resident = manager.models or any(
+                        lifecycle.active or lifecycle.resident is not None
+                        for _, lifecycle in self.native_lifecycles(resource))
+                    if (foreign is not None and resident and not self.turn_hold(resource)) or own_debt:
                         handoff.begin()  # pause before any available publication
                         return
                     from .manager import VLM_MODELS
@@ -309,13 +404,27 @@ class ManagerCapacitySource:
                     execution = worker.execution
                     lease, binding = native.active.get(execution, (None, None))
                     if (lease and binding is worker.binding and handoff is not None
-                            and foreign is None and worker.process is not None
+                            and (foreign is None or self.turn_hold(resource))
+                            and worker.process is not None
                             and worker.process.returncode is None):
                         expiry = self.native_expiry(registry, native, lease)
                         self.native_leases[resource, model] = (lease, expiry, execution)
                         publish('unavailable', 'native_worker_active')
                     else:
                         publish('unknown', 'native_worker_ownership_unconfirmed')
+                    continue
+                if native is not None and native.resident is not None:
+                    # Idle-resident between calls: the worker keeps its exact
+                    # lease, like a resident Ollama model. Never the cold path,
+                    # whose saved handed_off intent would start a handoff.
+                    resident = native.resident
+                    if handoff is None or not native.worker.running(resident.execution):
+                        publish('unknown', 'native_worker_ownership_unconfirmed')
+                        continue
+                    expiry = self.native_expiry(registry, native, resident.lease)
+                    self.native_leases[resource, model] = (resident.lease, expiry, None)
+                    self.observed_residency[resource, model] = (model, None, None)
+                    publish('available', 'native_worker_resident')
                     continue
                 staged_native = None
                 if mm is None:
@@ -607,3 +716,9 @@ class ManagerCapacitySource:
             except Exception:
                 if epoch == self.epoch:
                     publish('unknown','observation_unconfirmed')
+        if epoch == self.epoch and not self.paused and getattr(self.runtime, 'queue', None) is not None:
+            for resource in set(settings.models.values()):
+                try:
+                    self.release_idle_for_blocked_demand(resource)
+                except Exception:
+                    log.warning('Idle native worker release check incomplete resource=%s', resource)

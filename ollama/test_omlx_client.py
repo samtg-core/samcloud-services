@@ -226,3 +226,235 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
         await lifecycle.finish(grant, binding)
         reservations.reconcile_absent.assert_called_once()
         self.assertEqual(lifecycle.active, {})
+
+
+class FakeNativeWorker:
+    """Records starts/stops; a live 'process' until stopped."""
+
+    def __init__(self, binding):
+        from types import SimpleNamespace
+        self.binding, self.execution, self.calls = binding, None, []
+        self.process = None
+        self._ns = SimpleNamespace
+
+    async def start(self, execution, lease):
+        self.calls.append(('start', execution, lease))
+        self.execution, self.process = execution, self._ns(returncode=None, pid=4242)
+        return self.binding
+
+    async def stop(self, execution, binding):
+        self.calls.append(('stop', execution))
+        self.process.returncode = -15
+
+    async def absent(self, execution, binding):
+        return execution == self.execution and self.confirm_absent(binding.model)
+
+    def confirm_absent(self, model):
+        return self.process is not None and self.process.returncode is not None
+
+    def running(self, execution):
+        return (execution is not None and execution == self.execution
+                and self.process is not None and self.process.returncode is None)
+
+    async def responsive(self, execution):
+        return self.running(execution)
+
+    def transfer(self, previous, execution):
+        assert self.running(previous)
+        self.calls.append(('transfer', previous, execution))
+        self.execution = execution
+
+    def starts(self):
+        return [call for call in self.calls if call[0] == 'start']
+
+    def stops(self):
+        return [call for call in self.calls if call[0] == 'stop']
+
+
+class NativeResidencyTest(unittest.IsolatedAsyncioTestCase):
+    def lifecycle(self, keep_alive=300, renewal=None, ttl=3600):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from ollama.omlx_client import ReservedWorkerLifecycle, WorkerBinding
+
+        self.now = 1_000_000.0
+        self.binding = WorkerBinding(port=15123, api_key='fixture', model='inventory', protocol='splash')
+        self.worker = FakeNativeWorker(self.binding)
+        self.leases = iter(f'lease-{n}' for n in range(1, 10))
+        self.order = []
+        self.current = None
+
+        def reserve(*args, **kwargs):
+            self.current = next(self.leases)
+            self.expires = self.now + ttl
+            return self.current
+
+        def snapshot(model):
+            return {'lease_id': self.current, 'state': 'handed_off',
+                    'expires_at': datetime.fromtimestamp(self.expires, timezone.utc).isoformat()}
+
+        def reconcile(model, *, confirm_absent):
+            self.order.append(('reconcile', self.worker.process.returncode))
+            assert confirm_absent(model) is True
+            return {'lease_id': self.current, 'state': 'retired'}
+
+        self.reservations = SimpleNamespace(reserve=Mock(side_effect=reserve),
+                                            snapshot=Mock(side_effect=snapshot),
+                                            reconcile_absent=Mock(side_effect=reconcile))
+        lifecycle = ReservedWorkerLifecycle(
+            self.reservations, self.worker, model='splash-offering', resource='gpu',
+            service_id='model-service', memory_mb=61440, ttl_seconds=ttl,
+            keep_alive_seconds=keep_alive, renewal=renewal, clock=lambda: self.now)
+        self.addAsyncCleanup(self.stop_maintenance, lifecycle)
+        return lifecycle
+
+    async def stop_maintenance(self, lifecycle):
+        if lifecycle.maintenance is not None and not lifecycle.maintenance.done():
+            lifecycle.maintenance.cancel()
+
+    async def call(self, lifecycle, execution, *, keep=True):
+        grant = {'active_execution': execution}
+        binding = await lifecycle.acquire(grant)
+        self.now += 20  # inference
+        await lifecycle.finish(grant, binding, keep=keep)
+        self.now += 8   # tool round
+
+    async def test_keep_alive_zero_starts_and_stops_every_execution(self):
+        lifecycle = self.lifecycle(keep_alive=0)
+        await self.call(lifecycle, 'one')
+        await self.call(lifecycle, 'two')
+        self.assertEqual(self.reservations.reserve.call_count, 2)
+        self.assertEqual(len(self.worker.starts()), 2)
+        self.assertEqual(len(self.worker.stops()), 2)
+        self.assertIsNone(lifecycle.resident)
+
+    async def test_executions_from_different_grants_reuse_one_resident_worker(self):
+        lifecycle = self.lifecycle()
+        for execution in ('turn-a-1', 'turn-b-1', 'turn-a-2'):
+            await self.call(lifecycle, execution)
+        self.assertEqual(self.reservations.reserve.call_count, 1)
+        self.assertEqual(self.worker.starts(), [('start', 'turn-a-1', 'lease-1')])
+        self.assertEqual(self.worker.stops(), [])
+        self.assertEqual((lifecycle.resident.execution, lifecycle.resident.lease), ('turn-a-2', 'lease-1'))
+        self.reservations.reconcile_absent.assert_not_called()
+
+    async def test_keep_alive_idle_stops_then_settles_the_exact_lease(self):
+        lifecycle = self.lifecycle(keep_alive=300)
+        await self.call(lifecycle, 'one')
+        await lifecycle.tick()
+        self.assertIsNotNone(lifecycle.resident)  # still inside keep-alive
+        self.now += 300
+        await lifecycle.tick()
+        self.assertIsNone(lifecycle.resident)
+        self.assertEqual(lifecycle.active, {})
+        self.assertEqual(self.worker.stops(), [('stop', 'one')])
+        # reconcile_absent ran only after the process had exited
+        self.assertEqual(self.order, [('reconcile', -15)])
+
+    async def test_rejection_and_failure_paths_still_stop(self):
+        from unittest.mock import patch
+        from ollama.inference_supervisor import BackendEnded
+        from ollama.omlx_client import PrefillMemoryRejected, QueuedWorker
+
+        lifecycle = self.lifecycle()
+        queued = QueuedWorker('splash-offering', object(), lifecycle)
+        grant = {'model': 'splash-offering', 'active_execution': 'rejected'}
+        with patch('ollama.omlx_client.capture_chat', side_effect=PrefillMemoryRejected):
+            with self.assertRaises(BackendEnded):
+                await queued.execute(grant, {'operation': 'chat', 'body': {}})
+        self.assertEqual(self.worker.stops(), [('stop', 'rejected')])
+        self.assertIsNone(lifecycle.resident)
+        # A dead resident worker is never reused: it is settled and restarted.
+        await self.call(lifecycle, 'one')
+        self.worker.process.returncode = 1
+        await self.call(lifecycle, 'two')
+        self.assertEqual([call[1] for call in self.worker.starts()], ['rejected', 'one', 'two'])
+
+    async def test_no_reuse_when_the_unrenewable_lease_nears_expiry(self):
+        lifecycle = self.lifecycle(ttl=3600)
+        await self.call(lifecycle, 'one')
+        self.now = self.expires - lifecycle.reuse_runway  # within keep-alive? push deadline too
+        lifecycle.resident.deadline = self.now + 300
+        await self.call(lifecycle, 'two')
+        self.assertEqual([call[1:] for call in self.worker.starts()],
+                         [('one', 'lease-1'), ('two', 'lease-2')])
+        self.assertEqual(self.worker.stops(), [('stop', 'one')])
+
+    async def test_renewal_keeps_a_busy_worker_past_its_original_ttl(self):
+        from unittest.mock import AsyncMock
+        renewal = AsyncMock()
+        lifecycle = self.lifecycle(ttl=600, renewal=renewal)
+        renewal.register.side_effect = lambda lease: self.now + 600
+        renewal.renew.side_effect = lambda lease: ('lease-1b', self.now + 600)
+        grant = {'active_execution': 'long'}
+        binding = await lifecycle.acquire(grant)
+        original = self.now + 600
+        self.now = original - lifecycle.renew_margin + 1  # mid-execution, near expiry
+        await lifecycle.tick()
+        renewal.renew.assert_awaited_once_with('lease-1')
+        self.assertEqual(lifecycle.active['long'], ('lease-1b', self.binding))
+        self.now = original + 60  # past the first lease
+        await lifecycle.finish(grant, binding, keep=True)
+        self.assertEqual(lifecycle.resident.lease, 'lease-1b')
+        await self.call(lifecycle, 'next')
+        self.assertEqual(len(self.worker.starts()), 1)
+        self.assertEqual(self.worker.stops(), [])
+        self.now += 400
+        await lifecycle.tick()
+        renewal.retire.assert_awaited_once()
+        self.assertEqual(renewal.retire.await_args.args, ('lease-1b',))
+
+    async def test_resident_worker_is_released_on_request_and_quiesce(self):
+        lifecycle = self.lifecycle()
+        await self.call(lifecycle, 'one')
+        await lifecycle.request_release('capacity_for_other_model')
+        self.assertIsNone(lifecycle.resident)
+        self.assertEqual(self.worker.stops(), [('stop', 'one')])
+        self.assertFalse(await lifecycle.release_resident('quiesce'))
+
+
+class NativeProcessGroupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_keep_alive_retirement_exits_the_real_process_group_before_settlement(self):
+        from datetime import datetime, timezone
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from ollama.omlx_client import LocalWorkerProcess, ReservedWorkerLifecycle, WorkerBinding
+
+        now = [1_000_000.0]
+        binding = WorkerBinding(port=15123, api_key='fixture', model='inventory', protocol='splash')
+        worker = LocalWorkerProcess(binding, ['/bin/sleep', '60'], env={}, output=None)
+        seen = []
+
+        def reconcile(model, *, confirm_absent):
+            pid = worker.process.pid
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pid, 0)
+            seen.append(confirm_absent(model))
+            return {'lease_id': 'lease-1', 'state': 'retired'}
+
+        reservations = SimpleNamespace(
+            reserve=Mock(return_value='lease-1'),
+            snapshot=Mock(return_value={'lease_id': 'lease-1', 'state': 'handed_off',
+                'expires_at': datetime.fromtimestamp(now[0] + 3600, timezone.utc).isoformat()}),
+            reconcile_absent=Mock(side_effect=reconcile))
+        lifecycle = ReservedWorkerLifecycle(
+            reservations, worker, model='splash-offering', resource='gpu', service_id='svc',
+            memory_mb=1024, ttl_seconds=3600, keep_alive_seconds=300, clock=lambda: now[0])
+        with patch('ollama.omlx_client.worker_status', AsyncMock(return_value={'id': 'inventory'})):
+            for execution in ('one', 'two'):
+                grant = {'active_execution': execution}
+                await lifecycle.acquire(grant)
+                pid = worker.process.pid
+                await lifecycle.finish(grant, binding, keep=True)
+            self.assertEqual(reservations.reserve.call_count, 1)
+            self.assertEqual(worker.process.pid, pid)
+            os.killpg(pid, 0)  # group still alive while resident
+            now[0] += 301
+            await lifecycle.tick()
+        if lifecycle.maintenance is not None:
+            lifecycle.maintenance.cancel()
+        self.assertEqual(seen, [True])
+        self.assertIsNone(worker.process)
+        self.assertIsNone(lifecycle.resident)

@@ -294,6 +294,42 @@ class Arbiter:
             (resource, model),
         ).fetchone() is not None
 
+    def dependency_models(self, resource):
+        """Models of queued dependency calls (compaction, vision) whose parent turn waits on them."""
+        return [row['model'] for row in self.db.execute(
+            """SELECT DISTINCT g.model FROM dependency_continuations h
+               JOIN executions e ON e.id=h.execution_id JOIN grants g ON g.id=e.grant_id
+               WHERE g.resource=? AND h.phase IN ('pending','active') AND e.state='queued'""",
+            (resource,))]
+
+    def turn_held(self, resource, now=None):
+        """Whether a conversation turn on this resource still holds it.
+
+        A turn holds the device across all its calls, tool rounds and
+        dependency waits, and lets go when it yields, is released, or has been
+        idle for the stint idle grace. Running and uncertain work always holds.
+        A parent waiting on its dependency (compaction, vision) is held: its
+        continuation is pending or active until the child returns it.
+        Without an idle grace a granted turn holds until it yields or ends.
+        """
+        required(resource)
+        now = time.time() if now is None else now
+        grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+        cutoff = now - grace if grace is not None else None
+        return self.db.execute(
+            """SELECT 1 FROM grants g WHERE g.resource=? AND (
+                   g.state='uncertain'
+                   OR (g.state='granted' AND g.active_execution IS NOT NULL)
+                   OR (g.state='granted' AND g.lifetime='work_session'
+                       AND g.release_requested=0 AND g.yield_requested=0
+                       AND (g.idle_since IS NULL OR ? IS NULL OR g.idle_since > ?))
+                   OR (g.state IN ('queued','granted') AND g.release_requested=0 AND EXISTS
+                       (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
+                        AND h.phase IN ('pending','active'))))
+               LIMIT 1""",
+            (resource, cutoff, cutoff),
+        ).fetchone() is not None
+
     def _handoff(self, grant, reason, now):
         """Yield scheduling preference, not residency, saved results or executions."""
         if grant['active_execution'] or grant['state'] != 'granted':
@@ -572,6 +608,13 @@ class Arbiter:
                 (id,grant_id,client_key,request,state,created,updated,yield_grant_keys)
                 VALUES (?,?,?,?,'queued',?,?,?)""",
                 (execution_id, grant_id, client_key, body, now, now, encoded(list(yield_grant_keys))))
+            grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+            if (grant['state'] == 'granted' and grant['idle_since'] is not None
+                    and (grace is None or now - grant['idle_since'] < grace)):
+                # The owner returned within its grace: it is no longer idle, so
+                # a follow-up that waits (e.g. behind a parallel borrower) does
+                # not keep burning grace. A return after the grace stays late.
+                self.db.execute('UPDATE grants SET idle_since=NULL WHERE id=?', (grant_id,))
             if self.stint_policy is not None and grant['state'] == 'queued':
                 # Empty grants don't bank a place while their tools run. A
                 # returning conversation joins when it actually has ready work.

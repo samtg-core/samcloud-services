@@ -4,10 +4,15 @@ import json
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+import logging
 import os
 import signal
+import time
 
 import httpx
+
+log = logging.getLogger(__name__)
 
 
 class PrefillMemoryRejected(Exception):
@@ -205,19 +210,49 @@ class QueuedWorker:
             else:
                 code, detail = 'prefill_memory_rejected', 'oMLX rejected prefill because available memory was too low'
             raise BackendEnded({'kind': 'error', 'status': 400, 'code': code, 'detail': detail}) from None
-        await self.lifecycle.finish(grant, binding)
+        await self.lifecycle.finish(grant, binding, keep=True)
         return result
 
 
+@dataclass
+class ResidentWorker:
+    """A started worker between executions, still owning its exact lease."""
+
+    execution: str
+    lease: str
+    binding: WorkerBinding
+    deadline: float
+
+
 class ReservedWorkerLifecycle:
-    """Keep the exact initial reservation until the worker has stopped."""
+    """Keep the exact initial reservation until the worker has stopped.
+
+    keep_alive_seconds=0 starts and stops the worker for every execution. A
+    positive value keeps it resident between executions, as an Ollama model
+    stays loaded until its cooldown: the next execution for this model, from any
+    grant, reuses the same process and lease. The worker is released through the
+    same stop -> absent -> reconcile_absent path when it has been idle for
+    keep_alive_seconds, when its lease can no longer be renewed, or when the
+    capacity source or quiescence asks for it. A resident worker is always in
+    exactly one of `active` or `resident`, so the capacity source never sees
+    an unowned live process.
+    """
+
+    RENEW_RETRY_SECONDS = 30
 
     def __init__(self, reservations, worker, *, model, resource, service_id,
-                 memory_mb, ttl_seconds):
+                 memory_mb, ttl_seconds, keep_alive_seconds=0, renewal=None,
+                 renew_margin_seconds=None, clock=time.time):
         if (not model or not resource or not service_id or
                 type(memory_mb) is not int or memory_mb <= 0 or
                 type(ttl_seconds) is not int or ttl_seconds <= 0):
             raise ValueError('A configured model, resource, service and lease size are required')
+        if type(keep_alive_seconds) is not int or keep_alive_seconds < 0:
+            raise ValueError('keep_alive_seconds must be a non-negative integer')
+        if renew_margin_seconds is None:
+            renew_margin_seconds = max(2, ttl_seconds // 4)
+        if type(renew_margin_seconds) is not int or not 2 <= renew_margin_seconds < ttl_seconds:
+            raise ValueError('renew_margin_seconds must be an integer below the lease TTL')
         self.reservations = reservations
         self.worker = worker
         self.model = model
@@ -225,49 +260,259 @@ class ReservedWorkerLifecycle:
         self.service_id = service_id
         self.memory_mb = memory_mb
         self.ttl_seconds = ttl_seconds
+        self.keep_alive_seconds = keep_alive_seconds
+        self.renewal = renewal
+        self.renew_margin = renew_margin_seconds
+        # An execution never starts on a reused worker with less lease left.
+        self.reuse_runway = renew_margin_seconds // 2
+        self.clock = clock
         self.active = {}
+        self.resident = None
+        self.initial_lease = None
+        self.lease_expiry = None
+        self.renewable = False
+        self.retry_at = 0.0
+        self.lock = asyncio.Lock()
+        self.maintenance = None
+        self.release_task = None
+        self.on_resident = None  # capacity source hint, bound at startup
+        self._wake = None
+
+    def resident_ready(self):
+        return self.resident is not None and self._reusable(self.resident, self.clock())
+
+    def _reusable(self, resident, now):
+        return (now < resident.deadline and self.lease_expiry is not None
+                and self.lease_expiry - now > self.reuse_runway
+                and self.worker.running(resident.execution))
 
     async def acquire(self, grant):
         execution = grant['active_execution']
         if execution in self.active:
             raise RuntimeError('Execution already owns an oMLX worker')
-        lease = await asyncio.to_thread(
-            self.reservations.reserve, self.model, resource=self.resource,
-            service_id=self.service_id, memory_mb=self.memory_mb,
-            ttl_seconds=self.ttl_seconds)
-        if not isinstance(lease, str) or not lease:
-            raise RuntimeError('Physical lease admission is unconfirmed')
-        self.active[execution] = (lease, None)
-        binding = await self.worker.start(execution, lease)
-        if not isinstance(binding, WorkerBinding) or binding is not self.worker.binding:
-            raise RuntimeError('Worker startup is unconfirmed')
-        self.active[execution] = (lease, binding)
-        return binding
+        async with self.lock:
+            if execution in self.active:
+                raise RuntimeError('Execution already owns an oMLX worker')
+            resident, self.resident = self.resident, None
+            if resident is not None:
+                if self._reusable(resident, self.clock()):
+                    # Ownership moves synchronously, before any await.
+                    self.worker.transfer(resident.execution, execution)
+                    self.active[execution] = (resident.lease, resident.binding)
+                    if await self.worker.responsive(execution):
+                        self._poke()
+                        return resident.binding
+                    log.warning('Resident native worker unresponsive model=%s; restarting', self.model)
+                    await self._settle(execution, resident.lease, resident.binding)
+                else:
+                    self.active[resident.execution] = (resident.lease, resident.binding)
+                    await self._settle(resident.execution, resident.lease, resident.binding)
+            lease = await asyncio.to_thread(
+                self.reservations.reserve, self.model, resource=self.resource,
+                service_id=self.service_id, memory_mb=self.memory_mb,
+                ttl_seconds=self.ttl_seconds)
+            if not isinstance(lease, str) or not lease:
+                raise RuntimeError('Physical lease admission is unconfirmed')
+            self.initial_lease, self.lease_expiry, self.renewable = lease, None, False
+            self.active[execution] = (lease, None)
+            binding = await self.worker.start(execution, lease)
+            if not isinstance(binding, WorkerBinding) or binding is not self.worker.binding:
+                raise RuntimeError('Worker startup is unconfirmed')
+            self.active[execution] = (lease, binding)
+            if self.keep_alive_seconds:
+                await self._track(lease)
+                self._poke()
+            return binding
 
-    async def finish(self, grant, binding):
+    async def _track(self, lease):
+        """Learn the exact lease expiry; without it the worker is not kept."""
+        if self.renewal is not None:
+            try:
+                self.lease_expiry = await self.renewal.register(lease)
+                self.renewable = True
+                return
+            except Exception:
+                log.warning('Native residency renewal unavailable model=%s; '
+                            'worker is kept only within its first lease', self.model)
+        try:
+            row = await asyncio.to_thread(self.reservations.snapshot, self.model)
+            if row['lease_id'] != lease or row['state'] != 'handed_off':
+                raise ValueError('initial reservation differs from worker lease')
+            expiry = datetime.fromisoformat(row['expires_at'].replace('Z', '+00:00'))
+            if expiry.tzinfo is None:
+                raise ValueError('lease expiry must be timezone-aware')
+            self.lease_expiry = expiry.timestamp()
+        except Exception:
+            self.lease_expiry = None
+
+    async def finish(self, grant, binding, *, keep=False):
+        """Stop the worker, or with keep=True leave it resident for reuse.
+
+        Only a confirmed successful completion passes keep=True. Rejections
+        and failures keep today's stop -> reconcile behaviour.
+        """
         execution = grant['active_execution']
-        lease, owned_binding = self.active[execution]
-        if owned_binding is not binding:
-            raise RuntimeError('Worker identity changed before cleanup')
+        async with self.lock:
+            lease, owned_binding = self.active[execution]
+            if owned_binding is not binding:
+                raise RuntimeError('Worker identity changed before cleanup')
+            now = self.clock()
+            if (keep and self.keep_alive_seconds and self.lease_expiry is not None
+                    and self.lease_expiry - now > self.reuse_runway
+                    and self.worker.running(execution)):
+                del self.active[execution]
+                self.resident = ResidentWorker(execution, lease, binding, now + self.keep_alive_seconds)
+                self._poke()
+                if self.on_resident is not None:
+                    try:
+                        self.on_resident()
+                    except Exception:
+                        log.warning('Native residency publication incomplete model=%s', self.model)
+                return
+            await self._settle(execution, lease, binding)
+
+    async def _settle(self, execution, lease, binding):
         await self.worker.stop(execution, binding)
         if await self.worker.absent(execution, binding) is not True:
             raise RuntimeError('Worker cleanup is unconfirmed')
+        initial = self.initial_lease if self.initial_lease is not None else lease
         result = await asyncio.to_thread(
             self.reservations.reconcile_absent, self.model,
             confirm_absent=lambda model: model == self.model and self.worker.confirm_absent(binding.model))
-        if result.get('lease_id') != lease or result.get('state') != 'retired':
+        if result.get('lease_id') != initial or result.get('state') != 'retired':
             raise RuntimeError('Exact lease settlement is unconfirmed')
+        if self.renewable:
+            # A rolled-over successor is not the initial intent's lease.
+            await self.renewal.retire(
+                lease, confirm_absent=lambda: self.worker.confirm_absent(binding.model))
         del self.active[execution]
+        self.initial_lease, self.lease_expiry, self.renewable = None, None, False
         if isinstance(self.worker, LocalWorkerProcess):
             self.worker.settled(execution)
+
+    def _poke(self):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._wake is None:
+            self._wake = asyncio.Event()
+        self._wake.set()
+        if self.maintenance is None or self.maintenance.done():
+            self.maintenance = asyncio.create_task(self._maintain())
+
+    def _next_wake(self):
+        if self.resident is None and not (self.renewable and self.active):
+            return None
+        times = []
+        if self.resident is not None:
+            times.append(self.resident.deadline)
+        if self.lease_expiry is not None:
+            if self.renewable:
+                times.append(max(self.lease_expiry - self.renew_margin, self.retry_at))
+            elif self.resident is not None:
+                times.append(self.lease_expiry - self.reuse_runway)
+        return min(times) if times else None
+
+    async def _maintain(self):
+        while (wake := self._next_wake()) is not None:
+            self._wake.clear()
+            delay = wake - self.clock()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                    continue  # state changed; recompute
+                except TimeoutError:
+                    pass
+            try:
+                await self.tick()
+            except Exception:
+                # A failed release leaves the worker owned in `active` and the
+                # resource fail-closed; it needs reconciliation, not a retry loop.
+                log.warning('Native worker maintenance incomplete model=%s', self.model)
+                if self.resident is None:
+                    return
+                self.retry_at = self.clock() + self.RENEW_RETRY_SECONDS
+                await asyncio.sleep(self.RENEW_RETRY_SECONDS)
+
+    async def tick(self):
+        """Renew the lease near expiry; release an expired or dead resident worker."""
+        async with self.lock:
+            now = self.clock()
+            resident = self.resident
+            if (self.renewable and self.lease_expiry is not None and now >= self.retry_at
+                    and self.lease_expiry - now <= self.renew_margin
+                    and (resident is None or now < resident.deadline)):
+                await self._renew(now)
+                now = self.clock()
+            if self.resident is not None and not self._reusable(self.resident, now):
+                reason = 'keep_alive' if now >= self.resident.deadline else 'lease_or_process'
+                await self._release_resident(reason)
+
+    async def _renew(self, now):
+        if self.resident is not None:
+            owner, lease, binding = (self.resident.execution, self.resident.lease,
+                                     self.resident.binding)
+        elif len(self.active) == 1:
+            owner, (lease, binding) = next(iter(self.active.items()))
+        else:
+            owner = binding = None
+        # Any outcome but success waits before the next attempt.
+        self.retry_at = now + self.RENEW_RETRY_SECONDS
+        if binding is None or not self.worker.running(owner):
+            return
+        try:
+            successor, expiry = await self.renewal.renew(lease)
+        except Exception:
+            log.warning('Native residency renewal unconfirmed model=%s; will retry', self.model)
+            return
+        self.retry_at = 0.0
+        self.lease_expiry = expiry
+        if self.resident is not None and self.resident.execution == owner:
+            self.resident.lease = successor
+        elif owner in self.active:
+            self.active[owner] = (successor, binding)
+
+    async def _release_resident(self, reason):
+        resident, self.resident = self.resident, None
+        # Visible as owned for the whole stop/reconcile, exactly like finish().
+        self.active[resident.execution] = (resident.lease, resident.binding)
+        log.info('Releasing resident native worker model=%s reason=%s', self.model, reason)
+        await self._settle(resident.execution, resident.lease, resident.binding)
+
+    async def release_resident(self, reason):
+        """Stop an idle resident worker now. Returns True if one was released."""
+        async with self.lock:
+            if self.resident is None:
+                return False
+            try:
+                await self._release_resident(reason)
+            finally:
+                self._poke()
+            return True
+
+    def request_release(self, reason):
+        """Capacity-source hint: another model needs this room. Never blocks."""
+        if self.resident is None or (self.release_task is not None and not self.release_task.done()):
+            return self.release_task
+        self.release_task = asyncio.create_task(self.release_resident(reason))
+        def finished(done):
+            if not done.cancelled() and done.exception() is not None:
+                log.warning('Resident native worker release unconfirmed model=%s', self.model)
+        self.release_task.add_done_callback(finished)
+        return self.release_task
 
 
 class LocalWorkerProcess:
     """Run one service-configured foreground process and track its exact exit."""
 
-    def __init__(self, binding, command, *, env, output):
+    def __init__(self, binding, command, *, env, output, keep_alive_seconds=None):
         if not isinstance(binding, WorkerBinding) or not command:
             raise ValueError('Exact worker binding and launch command required')
+        if keep_alive_seconds is not None and (type(keep_alive_seconds) is not int or keep_alive_seconds < 0):
+            raise ValueError('keep_alive_seconds must be a non-negative integer')
+        # None: the service default chosen at startup. 0: stop after every call.
+        self.keep_alive_seconds = keep_alive_seconds
         self.binding = binding
         self.command = tuple(command)
         self.env = dict(env)
@@ -295,6 +540,26 @@ class LocalWorkerProcess:
                 return self.binding
             raise RuntimeError('oMLX worker exited during inventory check')
         raise RuntimeError('oMLX worker readiness unconfirmed')
+
+    def running(self, execution):
+        return (execution is not None and execution == self.execution
+                and self.process is not None and self.process.returncode is None)
+
+    async def responsive(self, execution):
+        """A resident worker answers its exact inventory before it is reused."""
+        if not self.running(execution):
+            return False
+        try:
+            await worker_status(self.binding)
+        except Exception:
+            return False
+        return self.running(execution)
+
+    def transfer(self, previous, execution):
+        """Hand a live resident worker to the next execution, without a restart."""
+        if not execution or not self.running(previous):
+            raise RuntimeError('Only a live resident worker can change owner')
+        self.execution = execution
 
     async def stop(self, execution, binding):
         if execution != self.execution or binding is not self.binding or self.process is None:
