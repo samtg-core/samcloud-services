@@ -74,6 +74,21 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
                                     transport=httpx.MockTransport(handle)):
                         self.fail('Rejected request opened a stream')
 
+        # Splash answers in OpenAI's error dialect; only its exact refusal is settled.
+        splash = {'message': 'prompt exceeds the context window', 'type': 'invalid_request_error',
+                  'code': 'context_length_exceeded'}
+        for body, exc in (({'error': splash}, ContextLengthRejected),
+                          ({'error': dict(splash, code='invalid_request_error')}, httpx.HTTPStatusError),
+                          ({'error': dict(splash, message='other')}, httpx.HTTPStatusError)):
+            with self.subTest(splash=body):
+                def handle(_, body=body):
+                    return httpx.Response(400, json=body)
+
+                with self.assertRaises(exc):
+                    async with chat(15123, 'fixture', 'inkling', {}, protocol='splash',
+                                    transport=httpx.MockTransport(handle)):
+                        self.fail('Rejected request opened a stream')
+
         binding = WorkerBinding(port=15123, api_key='fixture', model='inkling')
         lifecycle = SimpleNamespace(acquire=AsyncMock(return_value=binding), finish=AsyncMock())
         worker = QueuedWorker('inkling', object(), lifecycle)
