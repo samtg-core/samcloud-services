@@ -64,6 +64,30 @@ class ManagerCapacitySource:
 
             runtime.queue.supervisor.permitted_pair = self.permitted_pair
 
+    def residency_in_use(self, resource):
+        """Whether a resident model is still inside its keep-alive window.
+
+        Residency outlives a single execution: a model stays loaded, with its
+        plane lease, until the cooldown loop finds it idle. Another service's
+        queued lease waits for that point. Yielding to it as soon as a call
+        ended released the lease in every tool gap, so the same conversation's
+        next call queued behind the other service (Slice, Inkling exclusive vs
+        Unity, 2026-12). This applies equally to exclusive and shared grants.
+        """
+        from .manager import COOLDOWN_SECONDS
+        manager = self.runtime.manager
+        journal = getattr(getattr(getattr(self.runtime, 'queue', None), 'supervisor', None), 'journal', None)
+        now = time.time()
+        for name, mm in manager.models.items():
+            if getattr(mm, 'in_flight', 0) > 0:
+                return True
+            last = getattr(mm, 'last_used', None)
+            if type(last) in (int, float) and now - last < COOLDOWN_SECONDS:
+                return True
+            if journal is not None and journal.has_active_model(resource, name):
+                return True
+        return False
+
     def native_lifecycle(self, model):
         from .omlx_client import QueuedWorker
         provider = getattr(getattr(self.runtime, 'queue', None), 'providers', {}).get(model)
@@ -281,7 +305,8 @@ class ManagerCapacitySource:
                     foreign = handoff._foreign(registry)  # verifies hold policy and snapshot scope
                     own_debt = any(row.get('service_id') == handoff.initial.service for row in
                                    registry.get('unsettled', []) if isinstance(row, dict))
-                    if (foreign is not None and manager.models) or own_debt:
+                    if ((foreign is not None and manager.models and not self.residency_in_use(resource))
+                            or own_debt):
                         handoff.begin()  # pause before any available publication
                         return
                     from .manager import VLM_MODELS

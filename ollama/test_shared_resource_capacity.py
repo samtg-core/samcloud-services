@@ -480,6 +480,54 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.initial.snapshot('qwen')['lease_id'],'own-2')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
 
+    async def assert_residency_outlives_calls_until_keep_alive(self, *, exclusive):
+        import json
+        import time
+        from .manager import COOLDOWN_SECONDS
+        if exclusive:
+            config = self.root/'queue.json'
+            config.write_text(json.dumps(dict(journal=str(self.root/'queue.sqlite'), models={'qwen':'gpu'},
+                reservation_mb={'qwen': 61440}, exclusive_models=['qwen'], cold_load_mb={'qwen': 28672},
+                shared_queue_enabled=True)))
+            settings = self.runtime.settings = QueueSettings.from_file(config)
+            self.initial.exclusive_models = frozenset(settings.exclusive_models)
+            self.initial.budgets = dict(settings.reservation_mb)
+            self.initial.cold_load_mb = dict(settings.cold_load_mb)
+            self.runtime.residency_actor.store.exclusive_budgets = dict(settings.reservation_mb)
+            self.physical['memory_available_mb'] = 40000
+        lease = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                     memory_mb=61440 if exclusive else 100, ttl_seconds=LEASE_TTL)
+        mm = self.manager.models['qwen'] = SimpleNamespace(
+            name='qwen', lease_id=lease, memory_mb=40000 if exclusive else 100,
+            in_flight=0, last_used=time.time())
+        self.running = [{'name':'qwen'}]
+        await self.source.refresh(self.physical)
+        unity = self.unity('queued')
+        own = next(row for row in self.rows if row['id'] == lease)
+        for _ in range(3):  # call, tool gap, next call of the same turn
+            mm.in_flight = 1
+            await self.source.refresh(self.physical)
+            mm.in_flight, mm.last_used = 0, time.time()
+            await self.source.refresh(self.physical)
+            self.assertIsNone(self.runtime.shared_resource.task)
+            self.assertIs(self.source.permitted_model('gpu', 'qwen'), True)
+            self.assertIs(self.manager.models.get('qwen'), mm)
+            self.assertEqual((own['status'], unity['status']), ('active', 'queued'))
+        self.assertEqual(len(self.requests), 1)
+        # Idle past the same keep-alive the cooldown loop uses: yield now.
+        mm.last_used = time.time() - COOLDOWN_SECONDS - 1
+        await self.source.refresh(self.physical)
+        self.assertFalse(self.runtime.capacity.permitted('gpu'))
+        await self.runtime.shared_resource.task
+        self.assertEqual(self.manager.models, {})
+        self.assertEqual((own['status'], unity['status']), ('released', 'active'))
+
+    async def test_shared_residency_keeps_its_lease_across_calls_while_another_service_queues(self):
+        await self.assert_residency_outlives_calls_until_keep_alive(exclusive=False)
+
+    async def test_exclusive_residency_keeps_its_lease_across_calls_while_another_service_queues(self):
+        await self.assert_residency_outlives_calls_until_keep_alive(exclusive=True)
+
     async def test_explicitly_cancelled_demand_releases_unused_staged_reservation(self):
         grant=self.demand()
         await self.source.refresh(self.physical)
