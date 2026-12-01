@@ -371,16 +371,28 @@ class QueueStartup:
             except Exception:
                 raise RuntimeError('Durable startup requires confirmed absent vision backend') from None
         runtime = QueueRuntime.install(service,self.settings,registry_owner=owner)
-        from .manager import LEASE_TTL
+        from .manager import COOLDOWN_SECONDS, LEASE_TTL
+        lifecycles = []
         for model, worker in self.omlx_workers:
+            # Resident between calls like an Ollama model; 0 restores per-call start/stop.
+            keep_alive = (worker.keep_alive_seconds if worker.keep_alive_seconds is not None
+                          else COOLDOWN_SECONDS)
             lifecycle = ReservedWorkerLifecycle(
                 manager.initial_reservations, worker, model=model,
                 resource=self.settings.models[model], service_id=service.config.SC_SERVICE_ID,
-                memory_mb=self.settings.reservation_mb[model], ttl_seconds=LEASE_TTL)
+                memory_mb=self.settings.reservation_mb[model], ttl_seconds=LEASE_TTL,
+                keep_alive_seconds=keep_alive)
             manager.initial_reservations.bind_provider_absence(
                 model, lambda _, worker=worker: worker.confirm_absent(worker.binding.model))
             runtime.queue.bind_omlx_worker(QueuedWorker(model, runtime.queue.supervisor.journal, lifecycle))
+            lifecycles.append(lifecycle)
         runtime.bind_capacity_source(work_permitted=self.work_permitted)
+        from .inference_residency_manager import NativeResidencyRenewal
+        for lifecycle in lifecycles:
+            if lifecycle.keep_alive_seconds and runtime.residency_actor is not None:
+                lifecycle.renewal = NativeResidencyRenewal(
+                    runtime.residency_actor, manager.sc, model=lifecycle.model,
+                    resource=lifecycle.resource, ttl_seconds=LEASE_TTL)
         await runtime.release_stranded()
         return runtime
 
@@ -624,6 +636,20 @@ class QueueRuntime:
         while tasks := tuple(task for task in
                 (*supervisor.workers.values(), *supervisor.preparations) if not task.done()):
             await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+        from .omlx_client import QueuedWorker
+        natives = [provider.lifecycle for provider in getattr(self.queue, 'providers', {}).values()
+                   if isinstance(provider, QueuedWorker)]
+        if not _resource_handoff:
+            # Shutdown/maintenance retires idle-resident workers through their
+            # own stop -> reconcile path. A resource handoff decides itself.
+            for lifecycle in natives:
+                try:
+                    await asyncio.shield(lifecycle.release_resident('quiesce'))
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        'Resident native worker release unconfirmed model=%s', lifecycle.model)
+        native_owned = sum(len(lifecycle.active) + (lifecycle.resident is not None)
+                           for lifecycle in natives)
         counts = {row[0]:row[1] for row in supervisor.journal.db.execute(
             'SELECT state,COUNT(*) FROM executions GROUP BY state')}
         claims = len(self.queue.held_claims)
@@ -646,6 +672,7 @@ class QueueRuntime:
         host_owned = host_rank is not None and not host_rank.closed
         result = {'drained':not (counts.get('running', 0) or counts.get('uncertain', 0)
                               or claims or manager_claims or handoff_pending
+                              or (native_owned and not _resource_handoff)
                               or (groups or host_owned) and not _resource_handoff),
                 'running':counts.get('running', 0), 'uncertain':counts.get('uncertain', 0),
                 'queued':counts.get('queued', 0), 'held_claims':claims,

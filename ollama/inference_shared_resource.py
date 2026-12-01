@@ -131,6 +131,24 @@ class ResourceHandoff:
             raise Conflict('physical allocation ownership differs')
         return row
 
+    def _natives(self):
+        from .omlx_client import QueuedWorker
+        providers = getattr(self.runtime.queue, 'providers', {})
+        return [provider.lifecycle for model, provider in providers.items()
+                if isinstance(provider, QueuedWorker)
+                and self.runtime.settings.models.get(model) == self.resource]
+
+    def _turn_hold(self):
+        source = getattr(self.runtime, 'capacity_source', None)
+        return source is not None and source.turn_hold(self.resource)
+
+    async def _retire_natives(self):
+        """Idle-resident native workers end through their own stop -> reconcile path."""
+        for lifecycle in self._natives():
+            await lifecycle.release_resident('resource_handoff')
+            if lifecycle.active or lifecycle.resident is not None:
+                raise Conflict('native worker still owns the resource')
+
     def _absent(self, model):
         from .manager import VLM_MODELS
         if model in self.runtime.manager.models:
@@ -170,8 +188,15 @@ class ResourceHandoff:
                     and getattr(mm,'vlm_process',None) is not None
                     and mm.vlm_process.poll() is not None
                     for model,mm in manager.models.items())
-                if foreign is None and manager.models and not own_debt and not ended_child:
+                natives = self._natives()
+                resident = manager.models or any(
+                    lifecycle.active or lifecycle.resident is not None for lifecycle in natives)
+                # A queued foreign lease waits for the turn holding this device
+                # to end; unsettled debt or a dead vision child cannot wait.
+                foreign_wins = foreign is not None and not self._turn_hold()
+                if not foreign_wins and resident and not own_debt and not ended_child:
                     return self._finish()
+                await self._retire_natives()
                 rows = await source_call(lambda:manager.sc.list_leases(
                     resource_id=self.resource, service_id=self.initial.service))
                 for model, mm in list(manager.models.items()):
@@ -213,6 +238,7 @@ class ResourceHandoff:
                         allocations.append(allocation)
                 # Save exact IDs BEFORE unloading can erase manager inventory.
                 self._save('unloading', contender=foreign['id'] if foreign else None, allocations=allocations)
+            await self._retire_natives()
             for allocation in allocations:
                 model = allocation['model']
                 mm = manager.models.get(model)

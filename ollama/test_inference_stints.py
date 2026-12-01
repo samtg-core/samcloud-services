@@ -167,6 +167,55 @@ class StintJournal(unittest.TestCase):
         self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
         self.assertEqual(self.a.execution(pending['id'], 'creative')['state'], 'queued')
 
+    def test_follow_up_blocked_behind_a_borrower_keeps_its_grace(self):
+        self.a.close()
+        self.a = Arbiter(self.path, stint_policy=StintPolicy(idle_grace_seconds=300, capacity_parallel=True))
+        pair = dict(permitted_model=lambda *_: True, permitted_pair=lambda *_: True)
+        owner = self.a.submit('creative', 'turn', 'gpu', 'qwen')
+        first = self.a.enqueue(owner['id'], 'creative', 'one', {'operation': 'chat'})
+        self.assertEqual(self.a.dispatch_next('gpu', **pair)['execution']['id'], first['id'])
+        borrower = self.a.submit('vision', 'image', 'gpu', 'gemma')
+        long_call = self.a.enqueue(borrower['id'], 'vision', 'long', {'operation': 'chat'})
+        self.assertEqual(self.a.dispatch_next('gpu', **pair)['execution']['id'], long_call['id'])
+        self.a.finish(first['id'], {'answer': 'tool call'})
+        self.now += 8  # tool round, well inside the grace
+        follow_up = self.a.enqueue(owner['id'], 'creative', 'two', {'operation': 'chat'})
+        self.assertIsNone(self.a.dispatch_next('gpu', **pair))  # waits behind the borrower
+        other = self.a.submit('assistant', 'other', 'gpu', 'qwen')
+        self.a.enqueue(other['id'], 'assistant', 'x', {'operation': 'chat'})
+        self.now += 400  # the borrower's call outlasts the grace
+        self.a.finish(long_call['id'], {'answer': 'image'})
+        item = self.a.dispatch_next('gpu', **pair)
+        self.assertEqual(item['execution']['id'], follow_up['id'])
+        self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
+
+    def test_turn_hold_spans_tool_rounds_and_dependency_until_yield_or_grace(self):
+        parent, _ = self.queued()
+        self.assertFalse(self.a.turn_held('gpu'))  # demand is not yet a turn
+        self.finish()
+        self.now += 8
+        self.assertTrue(self.a.turn_held('gpu'))
+        child = self.a.submit('creative', 'compact', 'gpu', 'qwen', lifetime='execution')
+        compaction = self.a.enqueue(child['id'], 'creative', 'compact', {}, yield_grant_keys=('1777/main',))
+        self.now += 400  # a long wait for the dependency does not end the turn
+        self.assertTrue(self.a.turn_held('gpu'))
+        item = self.a.dispatch_next('gpu')
+        self.assertEqual(item['execution']['id'], compaction['id'])
+        self.assertEqual(self.a.get(parent['id'], 'creative')['handoff_reason'], 'dependency_wait')
+        self.assertTrue(self.a.turn_held('gpu'))
+        self.a.finish(compaction['id'], {'answer': 'summary'})
+        self.assertEqual(self.a.get(parent['id'], 'creative')['handoff_reason'], 'dependency_return')
+        self.assertTrue(self.a.turn_held('gpu'))
+        self.now += 299
+        self.assertTrue(self.a.turn_held('gpu'))
+        self.now += 2
+        self.assertFalse(self.a.turn_held('gpu'))  # idle past the stint grace
+        self.a.enqueue(parent['id'], 'creative', 'late', {})
+        self.finish()
+        self.assertTrue(self.a.turn_held('gpu'))
+        self.a.request_yield(parent['id'], 'creative')
+        self.assertFalse(self.a.turn_held('gpu'))  # explicit turn end
+
     def test_running_and_uncertain_work_never_expires(self):
         first, call = self.queued()
         self.queued('assistant')

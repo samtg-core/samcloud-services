@@ -21,7 +21,11 @@ def configured_omlx_worker(path):
             raise ValueError
         config = json.loads(path.read_text())
         needed = {'model', 'inventory_model', 'port', 'command', 'key_file'}
-        if set(config) - {'protocol'} != needed:
+        if set(config) - {'protocol', 'keep_alive_seconds'} != needed:
+            raise ValueError
+        # Optional: seconds an idle worker stays resident; 0 stops it after each call.
+        keep_alive = config.get('keep_alive_seconds')
+        if keep_alive is not None and (type(keep_alive) is not int or keep_alive < 0):
             raise ValueError
         command = config['command']
         if (not isinstance(command, list) or not command
@@ -42,7 +46,8 @@ def configured_omlx_worker(path):
         env.update(MLX_SERVE_WORKER_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     elif binding.protocol == 'splash':
         env.update(SPLASH_API_KEY=binding.api_key, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
-    return config['model'], LocalWorkerProcess(binding, command, env=env, output=None)
+    return config['model'], LocalWorkerProcess(binding, command, env=env, output=None,
+                                               keep_alive_seconds=keep_alive)
 
 
 def main(argv=None):
