@@ -48,6 +48,15 @@ class ReservationExceedsCapacity(CapacityDeferred):
         super().__init__('capacity_unavailable')
 
 
+class SavedReservationEnded(Conflict):
+    """The exact saved lease is over: released, cancelled or expired.
+
+    Not a reason to POST again. The owner retires the saved identity through
+    reconcile_absent (fresh provider absence, exact registry row) and only
+    then stages new demand.
+    """
+
+
 class InitialReservations:
     """Synchronous manager-thread adapter; each call owns its SQLite connection.
 
@@ -266,6 +275,8 @@ class InitialReservations:
         if not valid:
             # Expiry/cancellation is not a reason to silently POST again. Keep
             # this identity until explicit absence/release reconciliation.
+            if receipt.get('status') in ('released', 'cancelled', 'expired'):
+                raise SavedReservationEnded('saved reservation has ended; retire it before new demand')
             raise Conflict('saved reservation is not a current finite grant')
         db.execute("UPDATE initial_reservations SET state='reserved',expires_at=? WHERE model=?",
                    (receipt['expires_at'], row['model']))

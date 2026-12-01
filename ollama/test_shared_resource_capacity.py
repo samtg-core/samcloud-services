@@ -354,6 +354,54 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
     def wait_reason(self, execution):
         return self.runtime.queue.supervisor.journal.execution(execution['id'],'requester')['wait_reason']
 
+    async def ended_queued_reservation_is_retired_and_restaged(self, end):
+        """A saved queued lease that ended outside the gateway must not wedge demand.
+
+        Slice 2026-12-01 (ticket 1192): three queued reservations were granted,
+        ran out their TTL into the hold policy and were released by an admin.
+        Their models still had queued calls, so every refresh re-observed the
+        dead lease, raised Conflict and published observation_unconfirmed.
+        """
+        call=self.queued_call()
+        self.unity()
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'queued')
+        saved=self.initial.snapshot('qwen')['lease_id']
+        self.rows[:]=[r for r in self.rows if r['id']!='unity']
+        row=next(r for r in self.rows if r['id']==saved)
+        end(row)
+        await self.source.refresh(self.physical)
+        handoff=self.runtime.shared_resource
+        self.assertIsNotNone(handoff.task)
+        await handoff.task
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'retired')
+        self.assertNotEqual(row['status'],'active')
+        self.assertFalse(row['status']=='expired' and not row.get('settled_at')
+                         and row.get('expiry_reason')=='ttl_expired' and row.get('released') is None)
+        await self.source.refresh(self.physical)
+        self.assertEqual(len(self.requests),2)  # one fresh place in line, never the dead id
+        self.assertNotEqual(self.initial.snapshot('qwen')['lease_id'],saved)
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertIsNone(self.wait_reason(call))
+        return row
+
+    async def test_admin_released_queued_reservation_is_retired_and_restaged(self):
+        def release(row):
+            row['status']='released'
+        await self.ended_queued_reservation_is_retired_and_restaged(release)
+
+    async def test_settled_expired_queued_reservation_is_retired_and_restaged(self):
+        def settled(row):
+            row.update(status='expired',expiry_reason='ttl_expired',settled_at='2026-12-01T13:06:50Z')
+        row=await self.ended_queued_reservation_is_retired_and_restaged(settled)
+        self.assertEqual(row['status'],'expired')  # already settled; nothing to release
+
+    async def test_expired_unsettled_queued_reservation_is_settled_and_restaged(self):
+        def expire(row):
+            row.update(status='expired',expiry_reason='ttl_expired',settled_at=None,memory_mb=row['memory_mb'])
+        row=await self.ended_queued_reservation_is_retired_and_restaged(expire)
+        self.assertEqual(row['status'],'released')  # settled through the exact saved id
+
     async def test_registry_size_refusal_is_distinct_from_waiting_in_line(self):
         self.queued_call()
         refusal = {'status_code': 409, 'detail': {'code': 'exceeds_capacity'}}
