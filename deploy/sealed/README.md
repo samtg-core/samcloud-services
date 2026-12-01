@@ -29,6 +29,8 @@ Each `<host>` has a directory, `deploy/hosts/<host>/`, which holds:
 - `host.env`. It names the mesh device, the launchd run script, the
   qualification directory, the public URL and `CONFIGS`, the list of JSON files
   this repo owns for that host.
+- Optionally `LAUNCHER`, a launcher template in the same directory. It
+  replaces the composition's `gateway.py`; see "Slice runs the plain launcher".
 - One file for each name in `CONFIGS`. It replaces the same-named pinned file
   of the live composition, so **a host configuration change is a reviewed
   commit here**.
@@ -80,6 +82,39 @@ deploy prints that exact command.
 - Obelisk serves `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` with an 8192 MB
   reservation, so seats running on Obelisk read images there too. The gateway
   starts `mlx_vlm.server` from `~/code/mlx-vlm-server/.venv` when it is needed.
-- On Obelisk, `ordinary-queue.json` is kept identical to `queue.json`. Slice's
-  `ordinary-queue.json` differs from its `queue.json` and is not repo-owned yet,
-  so it is carried over from the live composition.
+- On Obelisk, `ordinary-queue.json` is kept identical to `queue.json`. On
+  Slice, `ordinary-queue.json` is what the plain launcher serves: every Slice
+  model except the 235B, which only the EXO coordinator serves. Slice's
+  `queue.json` is the EXO launcher's file and is not deployed.
+
+## Slice runs the plain launcher
+
+Slice's `host.env` sets `LAUNCHER=gateway.py`, so a Slice deploy seals
+`deploy/hosts/slice/gateway.py` in place of the composition's launcher. That
+launcher starts the ordinary `QueueStartup` from `ordinary-queue.json`: same
+journal, same durable reservation store (`initial-reservations.sqlite` beside
+the journal), same turn hold. It needs nobody after a restart.
+
+The EXO launcher it replaced built an attended EXO coordinator. After every
+restart that coordinator waits for its owner's
+`POST /v1/exo/session/activate`. Until then every Slice model reads
+`unknown / exo_group_ownership_unconfirmed`. Capacity refresh stops there, so
+grants of the gateway's own queued reservations are never renewed and expire
+into gpu-0's `hold` (ticket 1192, 2026-12-01).
+
+### A 235B window (EXO coordinator)
+
+The 235B runs only in a dedicated, attended window. Its owner runs it, and
+admission on Slice depends on them for the length of the window.
+
+1. Pick an EXO composition sealed at the current commit, for example
+   `sealed-gateway-8c98067-079bcc27`. Its `queue.json` includes the 235B. Check
+   it with `<runtime python> -I -B <dir>/gateway.py --inspect`.
+2. Back up the run script and point its `exec` line at that composition's
+   `gateway.py`. Then TERM the gateway. If the old process hangs in shutdown
+   with no child processes and no running executions, SIGKILL it.
+3. The coordinator owner sends `POST https://models-cs.samtg.xyz/v1/exo/session/activate`
+   with their own Authorization header. Capacity then leaves
+   `exo_group_ownership_unconfirmed`.
+4. To end the window, restore the backed-up run script and TERM the gateway
+   again. Do the same if the owner can't stay for the window.

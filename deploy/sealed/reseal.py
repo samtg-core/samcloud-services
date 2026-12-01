@@ -16,12 +16,18 @@ This tool keeps that contract and makes it repeatable from core source:
               --source <new source checkout>          (detached at --commit, read-only)
               --commit <full sha>
               [--config NAME=PATH ...]                (replace a pinned config file)
+              [--launcher PATH]                       (replace gateway.py with a template)
 
 It copies the composition, replaces the named config files, regenerates
 `source-files.json` and `provider-files.json` from `git ls-files` at the new
 source, points `POLICY['source']`/`POLICY['commit']` (gateway.py) and `SOURCE`
 (fixed_gateway.py) at the new checkout, re-pins every hash, and seals the
-files 0400. It never touches the live composition, never starts anything and
+files 0400.
+
+`--launcher` swaps the launcher itself, for example Slice's plain queued
+gateway in place of its EXO coordinator launcher. The template's `POLICY = {}`
+takes the live launcher's POLICY (source and commit repointed) and its PINS keys
+name the files it pins; every one must be in the new composition. It never touches the live composition, never starts anything and
 never reads a credential. Verify the result with the launcher's own
 `--inspect` before switching the run script to it.
 
@@ -102,6 +108,7 @@ def main(argv=None):
     parser.add_argument('--source', required=True, type=Path)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--config', action='append', default=[], metavar='NAME=PATH')
+    parser.add_argument('--launcher', type=Path)
     args = parser.parse_args(argv)
 
     if not re.fullmatch(r'[0-9a-f]{40}', args.commit):
@@ -124,6 +131,14 @@ def main(argv=None):
             raise SystemExit('reseal: %s is not a file of the live composition' % name)
         json.loads(Path(path).read_text())  # every replaceable config is JSON
         replacements[name] = Path(path)
+
+    template = None
+    if args.launcher is not None:
+        template = args.launcher.read_text()
+        literal(template, 'POLICY')
+        _, wanted = literal(template, 'PINS')
+        if not wanted:
+            raise SystemExit('reseal: launcher template pins nothing')
 
     rows = source_rows(args.source)
 
@@ -148,6 +163,13 @@ def main(argv=None):
     gateway = args.dst / 'gateway.py'
     text = gateway.read_text()
     match, policy = literal(text, 'POLICY')
+    if template is not None:
+        _, wanted = literal(template, 'PINS')
+        missing = sorted(name for name in wanted if not (args.dst / name).is_file())
+        if missing:
+            raise SystemExit('reseal: launcher pins files the composition lacks: %s' % ', '.join(missing))
+        text = template
+        match, _ = literal(text, 'POLICY')
     policy['source'] = str(args.source)
     policy['commit'] = args.commit
     text = text[:match.start(1)] + repr(policy) + text[match.end(1):]
@@ -158,6 +180,7 @@ def main(argv=None):
         seal(entry)
     print(json.dumps({'composition': str(args.dst), 'source': str(args.source), 'commit': args.commit,
                       'source_files': len(rows), 'replaced': sorted(replacements),
+                      'launcher': str(args.launcher) if args.launcher else None,
                       'gateway_sha256': sha_and_size(gateway)[1]}, sort_keys=True))
 
 

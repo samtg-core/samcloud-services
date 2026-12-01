@@ -9,6 +9,8 @@
 # CONFIGS replace the same-named pinned files of the live composition, so a
 # config change is a reviewed commit to deploy/hosts/<host>/, never an edit on
 # the host.
+# LAUNCHER, when set, names a launcher template in the same directory that
+# replaces the composition's gateway.py (reseal.py --launcher).
 #
 # Staging touches nothing live: a git bundle is shipped, a read-only source
 # checkout is staged beside the live one (stage-source.sh), a new composition
@@ -53,7 +55,7 @@ live_commit=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["commit"
   echo "deploy: could not read the live composition from $RUN_SCRIPT" >&2; exit 4; }
 echo "deploy: $host live ${live_commit:0:7} at $live_dir; target $short"
 
-cfgsum=$( (cd "$cfgdir" && cat $CONFIGS /dev/null) | shasum -a 256 | cut -c1-8)
+cfgsum=$( (cd "$cfgdir" && cat $CONFIGS ${LAUNCHER:-} /dev/null) | shasum -a 256 | cut -c1-8)
 new_src="$XDIR/sealed-source-$short"
 new_dir="$XDIR/sealed-gateway-$short-$cfgsum"
 work="$XDIR/sealed-deploy-$short-$cfgsum"
@@ -74,6 +76,10 @@ for name in $CONFIGS; do
   ship "$cfgdir/$name" "$work/$name"
   args="$args --config $name=$work/$name"
 done
+if [[ -n ${LAUNCHER:-} ]]; then
+  ship "$cfgdir/$LAUNCHER" "$work/launcher-$LAUNCHER"
+  args="$args --launcher $work/launcher-$LAUNCHER"
+fi
 if [[ $(remote "test -d $new_dir && echo yes") != yes ]]; then
   remote "/usr/bin/python3 $work/reseal.py --from $live_dir --to $new_dir --source $new_src --commit $commit $args"
 fi
