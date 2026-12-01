@@ -53,6 +53,7 @@ class ManagerCapacitySource:
         self.last = {}
         self.last_model = {}
         self.observed_residency = {}
+        self.native_leases = {}
         self.observed_cold_reservations = {}
         self.epoch = 0
         self.external = {}
@@ -63,7 +64,50 @@ class ManagerCapacitySource:
 
             runtime.queue.supervisor.permitted_pair = self.permitted_pair
 
+    def native_lifecycle(self, model):
+        from .omlx_client import QueuedWorker
+        provider = getattr(getattr(self.runtime, 'queue', None), 'providers', {}).get(model)
+        return provider.lifecycle if isinstance(provider, QueuedWorker) else None
+
+    @staticmethod
+    def native_expiry(registry, lifecycle, lease):
+        rows = [row for row in registry['leases'] if row.get('id') == lease]
+        if len(rows) != 1:
+            raise ValueError('Native lease observation unknown')
+        row = rows[0]
+        expiry = datetime.fromisoformat(row['expires_at'].replace('Z', '+00:00'))
+        if (row.get('agent_id') != lifecycle.reservations.owner
+                or row.get('service_id') != lifecycle.service_id
+                or row.get('resource_id') != lifecycle.resource
+                or row.get('status') != 'active' or row.get('exclusive') != 0
+                or type(row.get('memory_mb')) is not int or row['memory_mb'] != lifecycle.memory_mb
+                or expiry.tzinfo is None or expiry.timestamp() <= time.time()):
+            raise ValueError('Native lease ownership unconfirmed')
+        return expiry.timestamp()
+
+    def permitted_native_pair(self, resource, first, second, incumbent, candidate):
+        running = self.native_leases.get((resource, first))
+        staged = self.native_leases.get((resource, second))
+        if (self.paused or incumbent is None or candidate is None or not running or not staged
+                or self.last_model.get((resource, first), {}).get('reason') != 'native_worker_active'
+                or self.permitted_model(resource, second) is not True):
+            return False
+        lease, expiry, execution = running
+        next_lease, next_expiry, next_execution = staged
+        worker = incumbent.worker
+        return (expiry > time.time() and next_expiry > time.time() and lease != next_lease
+                and execution is not None and next_execution is None
+                and incumbent.active.get(execution) == (lease, worker.binding)
+                and worker.execution == execution and worker.process is not None
+                and worker.process.returncode is None and not candidate.active
+                and candidate.worker.execution is None
+                and worker.binding.port != candidate.worker.binding.port)
+
     def permitted_pair(self, resource, first, second):
+        incumbent = self.native_lifecycle(first)
+        candidate = self.native_lifecycle(second)
+        if incumbent is not None or candidate is not None:
+            return self.permitted_native_pair(resource, first, second, incumbent, candidate)
         if any(self.permitted_model(resource, name) is not True for name in (first, second)):
             return False
         manager = self.runtime.manager
@@ -171,6 +215,7 @@ class ManagerCapacitySource:
     def invalidate(self,reason='observing'):
         """Withdraw admission before collection, including failed collectors."""
         self.epoch += 1
+        self.native_leases.clear()
         for resource in set(self.runtime.settings.models.values()):
             self.publish(resource,'unknown',reason)
 
@@ -256,6 +301,23 @@ class ManagerCapacitySource:
                     # queued group member must let local residency drain.
                     publish('unavailable', 'exo_group_ownership')
                     continue
+                native = self.native_lifecycle(model)
+                if native is not None and native.active:
+                    # A native worker owns the initial reservation directly.
+                    # Its absence from manager.models is expected during a turn.
+                    worker = native.worker
+                    execution = worker.execution
+                    lease, binding = native.active.get(execution, (None, None))
+                    if (lease and binding is worker.binding and handoff is not None
+                            and foreign is None and worker.process is not None
+                            and worker.process.returncode is None):
+                        expiry = self.native_expiry(registry, native, lease)
+                        self.native_leases[resource, model] = (lease, expiry, execution)
+                        publish('unavailable', 'native_worker_active')
+                    else:
+                        publish('unknown', 'native_worker_ownership_unconfirmed')
+                    continue
+                staged_native = None
                 if mm is None:
                     self.observed_cold_reservations.pop((resource,model), None)
                     cold_claim = None
@@ -266,7 +328,10 @@ class ManagerCapacitySource:
                     except Conflict:
                         former=None
                     initial = getattr(manager, 'initial_reservations', None)
-                    prior_intent = initial.snapshot(model) if initial is not None else None
+                    prior_intent = (await source_call(initial.snapshot,model)
+                                    if initial is not None else None)
+                    if self.paused or epoch != self.epoch:
+                        return
                     needs_initial_retirement = (handoff is not None and former is not None and prior_intent is not None
                         and prior_intent['state'] == 'handed_off')
                     if former is not None and (former['state']!='retired' or needs_initial_retirement):
@@ -323,6 +388,8 @@ class ManagerCapacitySource:
                     # queue does not require a fixed whole-machine reservation.
                     from .manager import match_whisper_model
                     required = settings.reservation_mb.get(model)
+                    if model in settings.cold_load_mb:
+                        required = None  # Include current provider weight estimate in the cold fit.
                     whisper = match_whisper_model(model)
                     if whisper is not None:
                         # The loader uses this same catalogue size. An explicit
@@ -340,17 +407,29 @@ class ManagerCapacitySource:
                     if model in manager.models:
                         publish('unknown','residency_changed')
                         continue
+                    locked_memory = None
+                    uses_locked_memory = model in settings.locked_memory_models
+                    if uses_locked_memory:
+                        from .exo_groups.load_capacity import metal_policy
+                        locked_memory = await source_call(metal_policy, physical)
+                        if self.paused or epoch != self.epoch:
+                            return
+                    exclusive = model in settings.exclusive_models
+                    owned = None
                     if handoff is not None:
                         initial = manager.initial_reservations
-                        required = initial.required_memory(model, required)
+                        required = initial.load_requirement(model, required)
                         pending = self.runtime.queue.supervisor.journal.pending_models(resource)
-                        saved = initial.snapshot(model)
+                        saved = await source_call(initial.snapshot,model)
+                        if self.paused or epoch != self.epoch:
+                            return
                         journal = self.runtime.queue.supervisor.journal
                         if model in pending:
                             if saved is not None and saved['state'] in ('unknown','handed_off','retiring'):
                                 handoff.begin()
                                 return
                             from .inference_arbiter import CapacityDeferred
+                            from .inference_reservation import ReservationExceedsCapacity, matches_claim
                             from .manager import LEASE_TTL
                             if saved is None or saved['state'] not in ('queued','reserved'):
                                 # No reservation for bytes this host cannot hold.
@@ -360,7 +439,8 @@ class ManagerCapacitySource:
                                 # says so. A registry that is short queues the
                                 # request below: a place in line holds no bytes.
                                 early = cold_capacity(resource,required,
-                                    physical=physical,registry=registry,work_permitted=True)
+                                    physical=physical, registry=registry, work_permitted=True,
+                                    locked_memory=locked_memory, exclusive=exclusive)
                                 if early['reason'] == 'physical_capacity':
                                     journal.memory_wait(resource,model,required)
                                     publish('unavailable','physical_capacity')
@@ -369,6 +449,9 @@ class ManagerCapacitySource:
                                 owned = await source_call(lambda:initial.stage(model,
                                     resource=resource, service_id=initial.service,
                                     memory_mb=required, ttl_seconds=LEASE_TTL))
+                            except ReservationExceedsCapacity:
+                                publish('unavailable', 'reservation_exceeds_capacity')
+                                continue
                             except CapacityDeferred:
                                 # The lease waits in the resource queue. Say
                                 # whose leases hold the memory, from the same
@@ -391,25 +474,35 @@ class ManagerCapacitySource:
                             expiry = datetime.fromisoformat(row['expires_at'].replace('Z','+00:00'))
                             if (row.get('agent_id') != initial.owner or row.get('service_id') != initial.service
                                     or row.get('resource_id') != resource or row.get('status') != 'active'
-                                    or row.get('exclusive') != 0 or type(row.get('memory_mb')) is not int
-                                    or row['memory_mb'] != required or expiry.tzinfo is None
+                                    or not matches_claim({'exclusive': exclusive, 'memory_mb': required}, row)
+                                    or expiry.tzinfo is None
                                     or expiry.timestamp() <= time.time()
                                     or type(registry.get('available_memory_mb')) is not int
                                     or registry['available_memory_mb'] < 0):
                                 raise ValueError('staged grant is not current exact ownership')
+                            if native is not None and handoff._foreign(registry) is None:
+                                staged_native = (owned, self.native_expiry(registry, native, owned), None)
                             cold_claim = (owned, expiry.timestamp())
-                            registry = dict(registry,available_memory_mb=registry['available_memory_mb']+required)
+                            if not exclusive:
+                                registry = dict(registry, available_memory_mb=registry['available_memory_mb'] + required)
                             physical = await source_call(manager._collect_stats)
+                            if uses_locked_memory:
+                                locked_memory = await source_call(metal_policy, physical)
                             if self.paused or epoch != self.epoch:
                                 return
                         elif saved is not None and saved['state'] in ('queued','reserved'):
                             handoff.begin()  # unused metadata reservation; no idle default lease
                             return
                     verdict = cold_capacity(resource,required,
-                        physical=physical,registry=registry,work_permitted=True)
+                        physical=physical, registry=registry, work_permitted=True,
+                        locked_memory=locked_memory, exclusive=exclusive, owned_lease=owned)
                     if handoff is not None:
-                        if (verdict['reason'] == 'physical_capacity' and model in pending
-                                and initial.snapshot(model)['state'] == 'reserved'):
+                        reservation = None
+                        if verdict['reason'] == 'physical_capacity' and model in pending:
+                            reservation = await source_call(initial.snapshot,model)
+                            if self.paused or epoch != self.epoch:
+                                return
+                        if reservation is not None and reservation['state'] == 'reserved':
                             # Promoted, never handed to a provider, and the
                             # host cannot hold it: give the exact lease back
                             # now. The check above keeps it from re-staging
@@ -432,6 +525,8 @@ class ManagerCapacitySource:
                         if cold_claim is not None:
                             self.observed_cold_reservations[resource,model] = cold_claim
                         self.observed_residency[resource,model] = (model,None,None)
+                        if staged_native is not None:
+                            self.native_leases[resource, model] = staged_native
                     publish(verdict['state'],verdict['reason'])
                     continue
                 rows = await source_call(lambda: manager.sc.list_leases(
@@ -451,7 +546,12 @@ class ManagerCapacitySource:
                        row.get('exclusive') not in (0,1) for row in leases):
                     publish('unknown','registry_leases_unknown')
                     continue
-                if any(row['status']=='active' and row['exclusive']==1 for row in leases):
+                active = [row for row in leases if row['status'] == 'active']
+                if model in settings.exclusive_models:
+                    if len(active) != 1 or active[0].get('id') != lease or active[0]['exclusive'] != 1:
+                        publish('unknown', 'exclusive_ownership_unconfirmed')
+                        continue
+                elif any(row['exclusive'] == 1 for row in active):
                     publish('unavailable','exclusive_holder')
                     continue
                 if not isinstance(rows,list):
@@ -460,18 +560,18 @@ class ManagerCapacitySource:
                 if len(matches) != 1:
                     raise ValueError('exact lease unknown')
                 receipt = matches[0]
-                self.binding.actor.store.register(model,resource=resource,model=mm.name,receipt=receipt)
+                coverage = self.binding.actor.store.register(model,resource=resource,model=mm.name,receipt=receipt)
                 if not self.binding.ready(model):
                     publish('unknown','residency_unconfirmed')
                     continue
-                if not settings.reservation_mb:
+                if settings.exclusive_models and model not in settings.reservation_mb:
                     # Existing serving policy reuses a resident model. Keep
                     # measured use/free/reserved bytes separate in telemetry;
                     # do not add the draft's new resident physical-size gate.
                     self.observed_residency[resource,model] = (model,mm,lease)
                     publish('available','resident_existing_policy')
                     continue
-                device_budget = receipt['memory_mb']
+                device_budget = coverage['memory_mb']
                 if getattr(getattr(settings, 'stint_policy', None), 'capacity_parallel', False):
                     # Device use is aggregate. Compare it with the service's
                     # current claims on this pool, while sizing each model
@@ -493,7 +593,7 @@ class ManagerCapacitySource:
                 free,device = physical.get('memory_available_mb'),physical.get('memory_device_inuse_mb')
                 if type(free) is not int or free < 0 or type(device) is not int or device < 0:
                     publish('unknown','physical_capacity_unknown')
-                elif receipt['memory_mb'] < settings.reservation_mb.get(model,0):
+                elif coverage['memory_mb'] < settings.reservation_mb.get(model,0):
                     publish('unknown','reservation_under_budget')
                 elif capacity.usable_mb(free) <= 0:
                     publish('unavailable','host_headroom')

@@ -507,3 +507,17 @@ throughput and host-health benchmarks are separate.
 Current queue/native deployments may run pinned source ahead of this repository
 main. Record their exact revisions in the deployment configuration; installing
 this harness does not upgrade a serving gateway or prove rail availability.
+
+### Binding-required evaluation offerings
+
+A staged durable inference queue can list exact configured model names in
+its optional `binding_required` array. Native admission for those models
+requires a provider-verified inference binding that allows the requested
+model. The compatibility chat, completion, model-control and transcription
+queue paths refuse binding-required models. For isolated evaluations,
+configure distinct offering names and distinct service-owned cache paths
+and assign one offering to each eval binding. OpenAI model discovery excludes restricted names from its list and single-model
+lookup. Operator inventory can still show them for diagnostics.
+For an existing queue whose ordinary offers use dynamic sizing, provide an
+override for every binding-required offer and leave the ordinary offers
+on dynamic sizing. A full reservation map is also accepted.

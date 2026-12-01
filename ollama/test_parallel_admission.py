@@ -39,6 +39,53 @@ class ParallelAdmission(unittest.TestCase):
                     self.journal.request_release(gid,'seat')
                     self.assertEqual(self.journal.get(gid,'seat')['state'], 'released')
 
+    def test_surviving_owner_can_pair_again_after_primary_releases(self):
+        first, x = self.enqueue('qwen')
+        survivor, y = self.enqueue('inkling')
+        self.dispatch()
+        self.dispatch()
+        self.journal.request_release(first, 'seat')
+        self.journal.finish(x, {'ok': True})
+        peer, z = self.enqueue('qwen', 'next-turn')
+        self.assertIsNone(self.dispatch(None))
+        self.assertEqual(self.journal.get(survivor, 'seat')['parallel_slot'], 1)
+        self.assertEqual(self.dispatch()['execution']['id'], z)
+        self.assertEqual(self.journal.execution(y, 'seat')['state'], 'running')
+        self.assertEqual(self.journal.get(survivor, 'seat')['parallel_slot'], 0)
+        self.assertEqual(self.journal.get(peer, 'seat')['parallel_slot'], 1)
+        for gid, eid in ((survivor, y), (peer, z)):
+            self.journal.request_release(gid, 'seat')
+            self.journal.finish(eid, {'ok': True})
+            self.assertEqual(self.journal.get(gid, 'seat')['state'], 'released')
+
+    def test_primary_followup_rechecks_permission_and_preserves_fifo(self):
+        for waiting in (False, True):
+            with self.subTest(waiting=waiting):
+                primary, x = self.enqueue('qwen', f'q-{waiting}')
+                peer, y = self.enqueue('inkling', f'i-{waiting}')
+                self.dispatch()
+                self.dispatch()
+                self.journal.finish(x, {'ok': True})
+                z = self.journal.enqueue(primary, 'seat', 'next', {'operation': 'chat'})['id']
+                self.assertIsNone(self.dispatch(None))
+                if waiting:
+                    third, third_call = self.enqueue('large')
+                    self.assertIsNone(self.dispatch())
+                else:
+                    self.assertEqual(self.dispatch()['execution']['id'], z)
+                    self.assertEqual(self.journal.execution(y, 'seat')['state'], 'running')
+                    self.journal.finish(z, {'ok': True})
+                self.journal.finish(y, {'ok': True})
+                if waiting:
+                    self.assertEqual(self.dispatch()['execution']['id'], z)
+                    self.journal.finish(z, {'ok': True})
+                self.journal.request_release(primary, 'seat')
+                self.journal.request_release(peer, 'seat')
+                if waiting:
+                    self.assertEqual(self.dispatch()['execution']['id'], third_call)
+                    self.journal.finish(third_call, {'ok': True})
+                    self.journal.request_release(third, 'seat')
+
     def test_fifo_head_cannot_be_skipped(self):
         self.enqueue('qwen')
         self.enqueue('large')
@@ -159,6 +206,43 @@ class PairCapacityEvidence(unittest.TestCase):
         self.assertFalse(allowed())
         source.permitted_model.return_value = True
         client._backend = lambda _: 'http://same'
+        self.assertFalse(allowed())
+
+    def test_native_pair_requires_live_worker_and_distinct_staged_reservation(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        runtime = SimpleNamespace(capacity=SimpleNamespace())
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        first = ('gpu', 'loop')
+        second = ('gpu', 'dflash')
+        source.last_model[first] = {'reason': 'native_worker_active'}
+        expiry = time.time() + 120
+        binding = SimpleNamespace(port=18961)
+        process = SimpleNamespace(returncode=None)
+        worker = SimpleNamespace(binding=binding, execution='exec-1', process=process)
+        incumbent = SimpleNamespace(worker=worker, active={'exec-1': ('lease-1', binding)})
+        candidate = SimpleNamespace(active={}, worker=SimpleNamespace(
+            execution=None, binding=SimpleNamespace(port=18962)))
+        source.native_leases[first] = ('lease-1', expiry, 'exec-1')
+        source.native_leases[second] = ('lease-2', expiry, None)
+
+        def allowed():
+            return source.permitted_native_pair('gpu', 'loop', 'dflash', incumbent, candidate)
+
+        self.assertTrue(allowed())
+        for reservation in (('lease-1', expiry, None), ('lease-2', time.time() - 1, None),
+                            ('lease-2', expiry, 'exec-2')):
+            source.native_leases[second] = reservation
+            self.assertFalse(allowed())
+        source.native_leases[second] = ('lease-2', expiry, None)
+        candidate.worker.binding.port = binding.port
+        self.assertFalse(allowed())
+        candidate.worker.binding.port = 18962
+        process.returncode = 0
         self.assertFalse(allowed())
 
     def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
