@@ -8,6 +8,8 @@ from datetime import datetime
 import logging
 import os
 import signal
+import socket
+import subprocess
 import time
 
 import httpx
@@ -581,7 +583,11 @@ class LocalWorkerProcess:
         return execution == self.execution and binding is self.binding and self.confirm_absent(binding.model)
 
     def confirm_absent(self, model):
-        if model != self.binding.model or self.process is None or self.process.returncode is None:
+        if model != self.binding.model:
+            return False
+        if self.process is None and self.execution is None:
+            return self.observed_absent()
+        if self.process is None or self.process.returncode is None:
             return False
         if self.binding.protocol != 'splash':
             return True
@@ -592,6 +598,29 @@ class LocalWorkerProcess:
         except PermissionError:
             return False
         return False
+
+    def observed_absent(self):
+        """Absence of a worker this process never started (after a restart or crash).
+
+        With no process handle there is no exit status to read, so absence is
+        observed: nothing listens on the worker's port and no process runs the
+        worker's executable. Any error, a listener or a matching process is
+        "not confirmed", which keeps the model and its saved lease fail-closed.
+        """
+        try:
+            with socket.create_connection(('127.0.0.1', self.binding.port), timeout=1):
+                return False
+        except ConnectionRefusedError:
+            pass
+        except OSError:
+            return False
+        try:
+            listed = subprocess.run(['ps', '-axww', '-o', 'command='], capture_output=True, text=True,
+                                    timeout=10, check=True).stdout
+        except Exception:
+            return False
+        executable = self.command[0]
+        return not any(line.strip().startswith(executable) for line in listed.splitlines())
 
     def settled(self, execution):
         if execution != self.execution or not self.confirm_absent(self.binding.model):
