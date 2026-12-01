@@ -1,0 +1,97 @@
+#!/bin/bash
+# Deploy one commit of samcloud-services to one host's sealed gateway.
+#
+#   deploy/sealed/deploy-host.sh <host> <commit>            # stage + verify only
+#   deploy/sealed/deploy-host.sh <host> <commit> --restart  # ...then switch and restart
+#
+# Run from a working checkout that has <commit> (and the host's live commit).
+# <host> names deploy/hosts/<host>/host.env; the JSON files listed in its
+# CONFIGS replace the same-named pinned files of the live composition, so a
+# config change is a reviewed commit to deploy/hosts/<host>/, never an edit on
+# the host.
+#
+# Staging touches nothing live: a git bundle is shipped, a read-only source
+# checkout is staged beside the live one (stage-source.sh), a new composition
+# is sealed beside the live one (reseal.py) and checked with the launcher's own
+# --inspect. --restart then backs up the run script, points its exec line at
+# the new composition, sends TERM to the running gateway (launchd KeepAlive
+# starts the new one) and waits for /status to report the new loaded_commit.
+# The rollback command is printed before anything is switched.
+set -euo pipefail
+host=${1:?host} commit=${2:?commit} mode=${3:-}
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+cfgdir="$repo/deploy/hosts/$host"
+# shellcheck disable=SC1091
+. "$cfgdir/host.env"
+commit=$(git -C "$repo" rev-parse --verify "$commit^{commit}")
+short=${commit:0:7}
+
+remote() { ssh samcloud "$DEVICE -- bash -lc '$1'" < /dev/null 2>&1 | tr -d '\r' | grep -v -E '^Connecting|closed\.$' || true; }
+ship() {  # ship <local file> <remote path>, in argument-sized base64 chunks (no stdin over the mesh)
+  local src=$1 dst=$2 chunk
+  remote "rm -f $dst.b64"
+  base64 < "$src" | tr -d '\n' | fold -w 100000 | while read -r chunk || [[ -n $chunk ]]; do
+    remote "printf %s $chunk >> $dst.b64"
+  done
+  remote "base64 -d < $dst.b64 > $dst && rm $dst.b64"
+  local want got
+  want=$(shasum -a 256 "$src" | cut -d' ' -f1)
+  got=$(remote "shasum -a 256 $dst" | cut -d' ' -f1)
+  [[ $want == "$got" ]] || { echo "deploy: shipping $src failed ($got != $want)" >&2; exit 5; }
+}
+
+exec_line=$(remote "grep -E \"^exec .*/gateway.py --serve\" $RUN_SCRIPT")
+python=$(awk '{print $2}' <<<"$exec_line")
+live_gw=$(grep -oE '/[^ ]+/gateway.py' <<<"$exec_line")
+live_dir=${live_gw%/gateway.py}
+ship "$here/reseal.py" "/tmp/reseal-$host.py"
+live_policy=$(remote "/usr/bin/python3 /tmp/reseal-$host.py --policy $live_gw")
+live_source=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["source"])' "$live_policy")
+live_commit=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["commit"])' "$live_policy")
+[[ -n $python && -n $live_dir && -n $live_source && $live_commit =~ ^[0-9a-f]{40}$ ]] || {
+  echo "deploy: could not read the live composition from $RUN_SCRIPT" >&2; exit 4; }
+echo "deploy: $host live ${live_commit:0:7} at $live_dir; target $short"
+
+cfgsum=$( (cd "$cfgdir" && cat $CONFIGS /dev/null) | shasum -a 256 | cut -c1-8)
+new_src="$XDIR/sealed-source-$short"
+new_dir="$XDIR/sealed-gateway-$short-$cfgsum"
+work="$XDIR/sealed-deploy-$short-$cfgsum"
+remote "mkdir -p $work"
+
+ship "$here/reseal.py" "$work/reseal.py"
+ship "$here/stage-source.sh" "$work/stage-source.sh"
+if [[ $(remote "test -d $new_src && cat $new_src/.git/HEAD") != "$commit" ]]; then
+  bundle=$(mktemp -t gw-bundle).bundle
+  git -C "$repo" branch -f "deploy/$host-$short" "$commit" >/dev/null
+  git -C "$repo" bundle create -q "$bundle" "deploy/$host-$short" "^$live_commit"
+  git -C "$repo" branch -D "deploy/$host-$short" >/dev/null
+  ship "$bundle" "$work/src.bundle"
+  remote "bash $work/stage-source.sh $live_source $work/src.bundle $commit $new_src"
+fi
+args=""
+for name in $CONFIGS; do
+  ship "$cfgdir/$name" "$work/$name"
+  args="$args --config $name=$work/$name"
+done
+if [[ $(remote "test -d $new_dir && echo yes") != yes ]]; then
+  remote "/usr/bin/python3 $work/reseal.py --from $live_dir --to $new_dir --source $new_src --commit $commit $args"
+fi
+inspect=$(remote "cd /tmp && $python -I -B $new_dir/gateway.py --inspect 2>/dev/null")
+grep -q "\"commit\": \"$commit\"" <<<"$inspect" || { echo "deploy: --inspect failed for $new_dir" >&2; echo "$inspect" | tail -3 >&2; exit 6; }
+echo "deploy: $new_dir sealed and inspected ($(grep -oE '"source_files_verified": [0-9]+' <<<"$inspect"))"
+
+[[ $mode == --restart ]] || { echo "deploy: staged only; rerun with --restart to switch"; exit 0; }
+
+stamp=$(date -u +%Y%m%dT%H%MZ)
+backup="$RUN_SCRIPT.bak-$stamp-pre-$short"
+echo "deploy: ROLLBACK: ssh samcloud \"$DEVICE -- bash -lc 'cp -p $backup $RUN_SCRIPT && pkill -TERM -f $new_dir/gateway.py'\" < /dev/null"
+remote "cp -p $RUN_SCRIPT $backup && sed -i.tmp \"s#$live_dir/gateway.py#$new_dir/gateway.py#\" $RUN_SCRIPT && rm -f $RUN_SCRIPT.tmp && grep -c $new_dir/gateway.py $RUN_SCRIPT"
+remote "pkill -TERM -f $live_dir/gateway.py; echo signalled"
+for _ in $(seq 1 60); do
+  loaded=$(curl -s -m 5 -H @"$HOME/.samcloud/token.hdr" "$URL/status" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("loaded_commit",""))' 2>/dev/null || true)
+  [[ $loaded == "$commit" ]] && { echo "deploy: $host serving $short"; exit 0; }
+  sleep 5
+done
+echo "deploy: $host did not report $short within 5 minutes; use the ROLLBACK line above" >&2
+exit 7
