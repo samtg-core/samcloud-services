@@ -35,6 +35,23 @@ class QueueWatch(unittest.TestCase):
     def test_an_idle_turn_with_a_service_lease_queued_behind_it_is_named(self):
         self.assertEqual(self.kinds([grant()], [lease()]), ['BEHIND IDLE'])
 
+    def test_a_call_queued_behind_an_idle_turn_is_named_waiting(self):
+        # Slice, 2 Dec: a crashed client's idle grant held the device; a call
+        # waited 6 min behind it until the grant was yielded by key.
+        waiter = grant(id='w' * 32, owner='assistant', state='queued', queued_calls=1, queue_order=2)
+        self.assertEqual(self.kinds([grant(), waiter]), ['WAITING'])
+
+    def test_waiting_is_informational(self):
+        waiter = grant(id='w' * 32, owner='assistant', state='queued', queued_calls=1, queue_order=2)
+        _, found = qw.findings({'now': 200.0, 'grants': [grant(), waiter]}, {'gpu': []}, 'host/model-service')
+        self.assertFalse(any(f['kind'] in ('UNCERTAIN', 'BEHIND IDLE') for f in found))
+
+    def test_no_waiting_when_the_turn_is_running_or_parked(self):
+        waiter = grant(id='w' * 32, owner='assistant', state='queued', queued_calls=1, queue_order=2)
+        self.assertEqual(self.kinds([grant(active_execution='e1'), waiter]), [])
+        self.assertEqual(self.kinds([grant(handoff_reason='external_wait'), waiter]), [])
+        self.assertEqual(self.kinds([grant(), grant(id='w' * 32, state='queued', queued_calls=0)]), [])
+
     def test_the_gateways_own_lease_and_running_work_are_not_a_wait(self):
         self.assertEqual(self.kinds([grant()], [lease(service_id='host/model-service')]), [])
         self.assertEqual(self.kinds([grant(active_execution='e1')], [lease()]), [])
