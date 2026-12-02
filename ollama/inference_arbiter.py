@@ -1032,6 +1032,10 @@ class Arbiter:
             result = None
         if isinstance(result, dict):
             documents.append(result)
+            if isinstance(result.get('body'), dict):
+                # A non-streamed call is saved as {"kind": "json", "body": <the
+                # chat completion>}; the completion is the body, not the wrapper.
+                documents.append(result['body'])
         for (data,) in self.db.execute("SELECT data FROM execution_events WHERE execution_id=? "
                                        "AND kind='terminal' ORDER BY seq", (execution_id,)):
             for line in str(data).splitlines():

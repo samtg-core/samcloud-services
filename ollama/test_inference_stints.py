@@ -318,6 +318,25 @@ class StintJournal(unittest.TestCase):
                                               'finish_reason': 'tool_calls'}]})
         self.assertEqual(self.a.yield_by_key('creative', first['client_key'], 'one')['state'], 'granted')
 
+    def test_non_streamed_result_as_saved_is_also_mid_turn(self):
+        # The service saves a non-streamed call as {"kind": "json", "body": ...}
+        # (Slice receipt, 2 Dec: a tool-call ending yielded instead of parking).
+        first, _ = self.queued()
+        self.queued('assistant')
+        self.finish_with(result={'kind': 'json', 'body': {'choices': [
+            {'message': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1'}]},
+             'finish_reason': 'tool_calls'}]}})
+        parked = self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual((parked['state'], parked['handoff_reason']), ('granted', 'external_wait'))
+
+    def test_non_streamed_text_ending_still_yields(self):
+        first, _ = self.queued()
+        self.queued('assistant')
+        self.finish_with(result={'kind': 'json', 'body': {'choices': [
+            {'message': {'role': 'assistant', 'content': 'done'}, 'finish_reason': 'stop'}]}})
+        self.assertNotEqual(self.a.yield_by_key('creative', first['client_key'], 'one').get('handoff_reason'),
+                            'external_wait')
+
     def test_mid_turn_external_wait_still_hands_off_after_the_grace(self):
         first, _ = self.queued()
         other, _ = self.queued('assistant')
