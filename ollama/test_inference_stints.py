@@ -122,6 +122,75 @@ class StintJournal(unittest.TestCase):
         self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], first['id'])
         self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
 
+    def test_mid_turn_wait_parks_the_turn_for_services_not_for_other_turns(self):
+        first, _ = self.queued()
+        self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.assertTrue(self.a.turn_held('gpu', for_service=True))  # a plain tool round
+        parked = self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual((parked['state'], parked['handoff_reason']), ('granted', 'external_wait'))
+        self.assertTrue(self.a.turn_held('gpu'))
+        self.assertFalse(self.a.turn_held('gpu', for_service=True))
+        self.a.enqueue(first['id'], 'creative', 'two', {})
+        self.finish_with(stream_finish='stop')  # resumes in place; no longer parked
+        self.assertEqual(self.a.get(first['id'], 'creative')['handoff_reason'], 'external_return')
+        self.assertTrue(self.a.turn_held('gpu', for_service=True))
+
+    def test_parked_turn_keeps_its_place_when_its_job_takes_the_device(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        order = self.a.get(first['id'], 'creative')['queue_order']
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.now += 20
+        # The image lease took the device: the model reads unavailable.
+        self.assertIsNone(self.a.dispatch_next('gpu', permitted_model=lambda *_: False))
+        row = self.a.get(first['id'], 'creative')
+        self.assertEqual((row['state'], row['queue_order'], row['handoff_reason']),
+                         ('queued', order, 'external_wait'))
+        self.now += 100  # the job ends; the device is back before the turn's next call
+        self.assertIsNone(self.a.dispatch_next('gpu'))  # the other turn waits behind the place
+        self.assertEqual(self.a.next_handoff_at('gpu'), row['idle_since'] + 300)
+        self.a.enqueue(first['id'], 'creative', 'two', {})
+        item = self.a.dispatch_next('gpu')
+        self.assertEqual(item['grant']['id'], first['id'])
+        self.assertEqual(item['grant']['handoff_reason'], 'external_return')
+        self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
+
+    def test_parked_place_lapses_with_the_idle_grace(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.a.dispatch_next('gpu', permitted_model=lambda *_: False)
+        self.now += 301
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+        row = self.a.get(first['id'], 'creative')
+        self.assertEqual(row['handoff_reason'], 'idle_grace')
+        self.assertGreater(row['queue_order'], self.a.get(other['id'], 'assistant')['queue_order'])
+
+    def test_parked_turn_back_in_time_keeps_its_place_however_long_the_device_takes(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.a.dispatch_next('gpu', permitted_model=lambda *_: False)
+        self.now += 60
+        self.a.enqueue(first['id'], 'creative', 'two', {})  # back inside the grace
+        self.now += 900  # the job still holds the device
+        self.assertIsNone(self.a.dispatch_next('gpu', permitted_model=lambda *_: False))
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], first['id'])
+        self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
+
+    def test_released_parked_turn_frees_its_place(self):
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.a.dispatch_next('gpu', permitted_model=lambda *_: False)
+        self.a.request_release(first['id'], 'creative')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
     def test_non_streamed_tool_call_result_is_also_mid_turn(self):
         first, _ = self.queued()
         self.queued('assistant')

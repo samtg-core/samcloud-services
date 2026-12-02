@@ -167,7 +167,7 @@ class TurnHold(unittest.IsolatedAsyncioTestCase):
         provider = self.runtime.queue.providers.get(model)
         return provider.lifecycle if provider is not None else None
 
-    async def call(self, grant, key, model, *, yield_keys=()):
+    async def call(self, grant, key, model, *, yield_keys=(), result=None):
         call = self.journal.enqueue(grant['id'], grant['owner'], key, {'operation': 'chat'},
                                     yield_grant_keys=yield_keys)
         item = self.journal.dispatch_next('gpu', permitted_model=lambda *_: True)
@@ -185,7 +185,7 @@ class TurnHold(unittest.IsolatedAsyncioTestCase):
         else:
             mm.in_flight -= 1
             mm.last_used = time.time()
-        self.journal.finish(call['id'], {'kind': 'json', 'body': {}})
+        self.journal.finish(call['id'], result if result is not None else {'kind': 'json', 'body': {}})
         await self.source.refresh(self.physical)  # completion refresh
         self.assertIsNone(self.runtime.shared_resource.task)
 
@@ -276,6 +276,34 @@ class TurnHold(unittest.IsolatedAsyncioTestCase):
         await self.source.refresh(self.physical)  # recently used, but no turn holds it
         await self.runtime.shared_resource.task
         self.assertEqual((unity['status'], self.unloads), ('active', [QWEN]))
+
+    async def test_turn_waiting_on_its_own_job_gives_it_the_device_and_keeps_its_place(self):
+        # Ticket 1206: Slice inference -> image job. The turn asks for a tool,
+        # the tool queues an image lease on the same device and waits on it
+        # (sc-queue-wait). The job gets the device; the turn keeps its place.
+        self.build(INKLING, exclusive=True)
+        await self.resident_ollama(INKLING, exclusive=True)
+        grant = self.journal.submit('hermes', 'turn', 'gpu', INKLING)
+        await self.call(grant, 'one', INKLING, result={'choices': [{'finish_reason': 'tool_calls'}]})
+        other = self.journal.submit('assistant', 'other', 'gpu', INKLING)
+        self.journal.enqueue(other['id'], 'assistant', 'x', {'operation': 'chat'})
+        image = self.unity()  # the turn's own job, queued on the device
+        await self.source.refresh(self.physical)
+        self.assertIsNone(self.runtime.shared_resource.task)  # a tool round still holds
+        self.journal.yield_by_key('hermes', 'turn', 'one')  # its lifecycle dependency_wait
+        self.assertTrue(self.journal.turn_held('gpu'))  # against other conversations
+        self.assertFalse(self.journal.turn_held('gpu', for_service=True))
+        await self.source.refresh(self.physical)
+        self.assertIsNotNone(self.runtime.shared_resource.task)
+        await self.runtime.shared_resource.task
+        self.assertEqual((image['status'], self.unloads), ('active', [INKLING]))
+        self.assertIsNone(self.journal.dispatch_next('gpu', permitted_model=lambda *_: True))
+        self.release('unity')  # the job ends
+        follow_up = self.journal.enqueue(grant['id'], 'hermes', 'two', {'operation': 'chat'})
+        item = self.journal.dispatch_next('gpu', permitted_model=lambda *_: True)
+        self.assertEqual(item['execution']['id'], follow_up['id'])
+        self.assertEqual(self.journal.get(grant['id'], 'hermes')['handoff_reason'], 'external_return')
+        self.assertEqual(self.journal.get(other['id'], 'assistant')['state'], 'queued')
 
     async def test_idle_native_worker_is_published_resident_without_requeueing_the_turn(self):
         self.build(SPLASH, native=True)

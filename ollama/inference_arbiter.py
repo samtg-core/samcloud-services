@@ -276,8 +276,41 @@ class Arbiter:
             WHERE g.resource=? AND g.state='queued' AND g.id!=? AND EXISTS
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
-        return next((row for row in rows if permitted_model is None or
-                     permitted_model(resource,row['model']) is True),None)
+        place = self._parked_place(resource, excluding)
+        return next((row for row in rows if (place is None or row['queue_order'] <= place)
+                     and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
+
+    def _parked_cutoff(self, now=None):
+        grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+        if grace is None:
+            return None
+        return (time.time() if now is None else now) - grace
+
+    def _parked_place(self, resource, excluding=''):
+        """Queue place a parked turn keeps while its own job has the device.
+
+        A turn waiting on its own external job (an image or render lease) gave
+        the device to that job, not its place to other conversations. Until its
+        idle grace lapses, nothing queued behind it starts.
+        """
+        cutoff = self._parked_cutoff()
+        if cutoff is None:
+            return None
+        row = self.db.execute("""SELECT MIN(queue_order) FROM grants WHERE resource=? AND id!=?
+            AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
+            AND idle_since IS NOT NULL AND idle_since>?""", (resource, excluding, cutoff)).fetchone()
+        return row[0] if row else None
+
+    def _expire_parked(self, resource, now):
+        """A parked turn whose grace lapsed loses its place, like any idle turn."""
+        cutoff = self._parked_cutoff(now)
+        if cutoff is None:
+            return
+        for row in self.db.execute("""SELECT id FROM grants WHERE resource=? AND state='queued'
+                AND handoff_reason='external_wait' AND (idle_since IS NULL OR idle_since<=?)
+                ORDER BY queue_order""", (resource, cutoff)).fetchall():
+            self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,
+                handoff_reason='idle_grace',updated=? WHERE id=?""", (self._next_order(), now, row['id']))
 
     def pending_models(self, resource):
         """Actual saved inference demand, not an idle requester's affinity."""
@@ -302,7 +335,7 @@ class Arbiter:
                WHERE g.resource=? AND h.phase IN ('pending','active') AND e.state='queued'""",
             (resource,))]
 
-    def turn_held(self, resource, now=None):
+    def turn_held(self, resource, now=None, *, for_service=False):
         """Whether a conversation turn on this resource still holds it.
 
         A turn holds the device across all its calls, tool rounds and
@@ -311,6 +344,11 @@ class Arbiter:
         A parent waiting on its dependency (compaction, vision) is held: its
         continuation is pending or active until the child returns it.
         Without an idle grace a granted turn holds until it yields or ends.
+
+        for_service: asked on behalf of a queued foreign service lease. A turn
+        parked on its own external job (its lifecycle yield came between tool
+        calls) does not hold the device against that service; it keeps its
+        queue place against other conversations instead.
         """
         required(resource)
         now = time.time() if now is None else now
@@ -322,18 +360,27 @@ class Arbiter:
                    OR (g.state='granted' AND g.active_execution IS NOT NULL)
                    OR (g.state='granted' AND g.lifetime='work_session'
                        AND g.release_requested=0 AND g.yield_requested=0
+                       AND NOT (? AND g.handoff_reason IS 'external_wait')
                        AND (g.idle_since IS NULL OR ? IS NULL OR g.idle_since > ?))
                    OR (g.state IN ('queued','granted') AND g.release_requested=0 AND EXISTS
                        (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
                         AND h.phase IN ('pending','active'))))
                LIMIT 1""",
-            (resource, cutoff, cutoff),
+            (resource, 1 if for_service else 0, cutoff, cutoff),
         ).fetchone() is not None
 
     def _handoff(self, grant, reason, now):
         """Yield scheduling preference, not residency, saved results or executions."""
         if grant['active_execution'] or grant['state'] != 'granted':
             raise Conflict('cannot hand off running or uncertain work')
+        cutoff = self._parked_cutoff(now)
+        if (reason == 'capacity_changed' and not grant['yield_requested']
+                and grant['handoff_reason'] == 'external_wait' and cutoff is not None
+                and grant['idle_since'] is not None and grant['idle_since'] > cutoff):
+            # The device went to the turn's own job. Keep the place and the
+            # park; _expire_parked ends it when the grace lapses.
+            self.db.execute("UPDATE grants SET state='queued',updated=? WHERE id=?", (now, grant['id']))
+            return
         if (reason == 'capacity_changed' and not grant['yield_requested']
                 and self._has_return_credit(grant['id'])):
             # Physical admission may disappear during handback. Let available
@@ -435,6 +482,12 @@ class Arbiter:
             return None
         row = self.db.execute("SELECT * FROM grants WHERE resource=? AND state='granted'",
                               (resource,)).fetchone()
+        if row is None and policy.idle_grace_seconds is not None:
+            parked = self.db.execute("""SELECT MIN(idle_since) FROM grants WHERE resource=?
+                AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
+                AND idle_since IS NOT NULL""", (resource,)).fetchone()[0]
+            if parked is not None:
+                return parked + policy.idle_grace_seconds
         if (row is None or row['active_execution'] or row['release_requested'] or
                 row['lifetime'] != 'work_session' or self._ready_grant(resource, row['id']) is None):
             return None
@@ -615,7 +668,20 @@ class Arbiter:
                 # a follow-up that waits (e.g. behind a parallel borrower) does
                 # not keep burning grace. A return after the grace stays late.
                 self.db.execute('UPDATE grants SET idle_since=NULL WHERE id=?', (grant_id,))
-            if self.stint_policy is not None and grant['state'] == 'queued':
+            parked = (self.stint_policy is not None and grant['state'] == 'queued'
+                      and grant['handoff_reason'] == 'external_wait' and not grant['release_requested'])
+            if parked:
+                cutoff = self._parked_cutoff(now)
+                if cutoff is not None and grant['idle_since'] is not None and grant['idle_since'] > cutoff:
+                    # Back from its own job inside the grace: the turn resumes in
+                    # its kept place, and its admission wait is now unbounded.
+                    self.db.execute("UPDATE grants SET handoff_reason='external_return',updated=? "
+                                    "WHERE id=?", (now, grant_id))
+                else:
+                    self.db.execute("UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,"
+                                    "handoff_reason='idle_grace',updated=? WHERE id=?",
+                                    (self._next_order(), now, grant_id))
+            elif self.stint_policy is not None and grant['state'] == 'queued':
                 # Empty grants don't bank a place while their tools run. A
                 # returning conversation joins when it actually has ready work.
                 returning = self._has_return_credit(grant_id)
@@ -692,6 +758,7 @@ class Arbiter:
             if self.db.execute('SELECT 1 FROM resource_waits WHERE resource=?', (resource,)).fetchone():
                 return None
             now = time.time()
+            self._expire_parked(resource, now)
             self._restore_ended_dependencies(resource, now)
             owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
                                      "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
@@ -769,8 +836,11 @@ class Arbiter:
             return None
         started = (grant['stint_started'] if grant['state'] == 'granted'
                    or self._has_return_credit(grant['id']) else now)
+        if grant['handoff_reason'] in ('external_wait', 'external_return') and grant['state'] == 'queued':
+            started = grant['stint_started']  # the same turn resumes in its place
         self.db.execute("""UPDATE grants SET state='granted',active_execution=?,updated=?,parallel_slot=?,
-            stint_started=?,idle_since=NULL WHERE id=?""",
+            stint_started=?,idle_since=NULL,handoff_reason=CASE WHEN handoff_reason='external_wait'
+            THEN 'external_return' ELSE handoff_reason END WHERE id=?""",
                         (call['id'], now, slot, started if started is not None else now, grant['id']))
         self.db.execute("UPDATE executions SET state='running',wait_reason=NULL,updated=? WHERE id=?", (now, call['id']))
         # Exactly one resumed call gets the return credit. Subsequent calls
@@ -880,11 +950,15 @@ class Arbiter:
                     and latest['state'] == 'complete' and self._ended_with_tool_calls(latest['id'])):
                 # The model asked for tools, so this turn is not over. A tool
                 # waiting on another service (an image job, sc-queue-wait) is a
-                # tool round like any other: the turn keeps the device for the
-                # idle grace, then hands off as usual. Yielding at once sent the
-                # turn to the back of the queue even when the tool returned in a
-                # second (ticket 1192, Obelisk 2026-12-01 21:56).
-                return dict(row)
+                # tool round: the turn keeps its place for the idle grace, then
+                # hands off as usual. Yielding at once sent the turn to the back
+                # of the queue even when the tool returned in a second (ticket
+                # 1192, Obelisk 2026-12-01 21:56). It is parked, not held: a
+                # queued service lease (the job it waits on) may take the device
+                # meanwhile (ticket 1206), and other conversations still wait.
+                self.db.execute("UPDATE grants SET handoff_reason='external_wait',updated=? WHERE id=?",
+                                (time.time(), row['id']))
+                return dict(self.db.execute('SELECT * FROM grants WHERE id=?', (row['id'],)).fetchone())
             return self._request_yield(row)
 
     def _ended_with_tool_calls(self, execution_id):
