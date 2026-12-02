@@ -18,6 +18,10 @@ state and names three things:
               a reader can tell which.
   PARKED      a turn parked on its own job (external_wait). Informational: it
               gave the device to services and kept its place.
+  WAITING     another conversation's call queued while a turn holds the
+              resource idle. Informational: a tool round is the contract. A
+              long idle age with no client left (a crashed holder) is the case
+              release-on-exit hands back; this names it so it can be checked.
 
 Nothing is released, yielded or written. Exit status is 1 when UNCERTAIN or
 BEHIND IDLE is present, so a loop can stop and post.
@@ -112,6 +116,16 @@ def findings(data, leases_by_resource, gateway_service):
         if g['state'] == 'queued' and g['handoff_reason'] == 'external_wait' and not g['release_requested']:
             out.append({'kind': 'PARKED', 'resource': g['resource'], 'grant': g['id'],
                         'owner': g['owner'], 'model': g['model'], 'since': g['idle_since']})
+    for g in data['grants']:
+        if g['state'] != 'queued' or not g['queued_calls']:
+            continue
+        for h in data['grants']:
+            if (h['resource'] == g['resource'] and h['state'] == 'granted'
+                    and h['lifetime'] == 'work_session' and not h['active_execution']
+                    and not h['release_requested'] and h['handoff_reason'] != 'external_wait'):
+                out.append({'kind': 'WAITING', 'resource': g['resource'], 'grant': h['id'],
+                            'owner': h['owner'], 'model': h['model'], 'since': h['idle_since'],
+                            'waiter': g['id'], 'waiter_owner': g['owner'], 'waiter_model': g['model']})
     for resource, leases in leases_by_resource.items():
         waiting = [l for l in leases if l.get('status') == 'queued'
                    and l.get('service_id') != gateway_service]
@@ -158,6 +172,8 @@ def main():
             if f['kind'] == 'BEHIND IDLE':
                 line += '  <- lease %s from %s, %s MB, queued %s' % (
                     f['lease'], f['lease_service'], f['lease_memory_mb'], f['lease_queued_at'])
+            if f['kind'] == 'WAITING':
+                line += '  <- %s (%s) waits, grant %s' % (f['waiter_owner'], f['waiter_model'], f['waiter'][:8])
             print(line)
     return 1 if any(f['kind'] in ('UNCERTAIN', 'BEHIND IDLE') for f in found) else 0
 
