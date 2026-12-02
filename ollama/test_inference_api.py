@@ -240,6 +240,48 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.journal.get(first, 'creative')['state'], 'queued')
         self.assertEqual((await self.client.post(path)).status_code, 200)
 
+    async def test_owner_gone_yields_by_key_for_the_verified_owner_only(self):
+        first = await self.grant()
+        call = await self.call(first)
+        second = await self.grant(owner='assistant')
+        next_call = await self.call(second, owner='assistant')
+        path = '/v1/inference/grants/yield'
+        foreign = await self.client.post(path, json={'grant_keys': ['turn']},
+                                         headers={'Authorization': 'Bearer assistant-test'})
+        # The assistant's own key 'turn' is its own grant, never creative's.
+        self.assertEqual(foreign.status_code, 200)
+        self.assertEqual(self.s.journal.get(first, 'creative')['yield_requested'], 0)
+        response = await self.client.post(path, json={'grant_keys': ['turn', 'not-submitted']})
+        self.assertEqual(response.status_code, 200, response.text)
+        outcomes = {g['grant_key']: g['outcome'] for g in response.json()['grants']}
+        self.assertEqual(outcomes, {'turn': 'yield_requested', 'not-submitted': 'unknown'})
+        self.assertEqual(self.s.journal.execution(call['id'], 'creative')['state'], 'running')
+        self.gate.set()
+        await asyncio.wait_for(self.s.observe(next_call['id'], 'assistant'), 2)
+        self.assertEqual(self.entered, ['creative', 'assistant'])
+        again = await self.client.post(path, json={'grant_keys': ['turn']})
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual((await self.client.post(path, json={'grant_keys': []})).status_code, 422)
+        self.assertEqual((await self.client.post(path, json={'grant_keys': ['x'], 'session': 'y'})).status_code, 422)
+
+    async def test_owner_gone_route_is_open_to_its_own_binding_only(self):
+        policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['qwen'])
+        (Path(self.temp.name) / 'attempt-one.json').write_text(json.dumps(policy))
+        (Path(self.temp.name) / 'attempt-two.json').write_text(json.dumps(policy))
+        identity = {'username': 'runtime', 'owner_id': policy['issuer'], 'valid': True}
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            one = {'X-Samcloud-Inference-Binding': 'attempt-one'}
+            created = await self.client.post('/v1/inference/grants', json={'model': 'qwen', 'key': 'k'},
+                                             headers=one)
+            self.assertEqual(created.status_code, 202)
+            other = await self.client.post('/v1/inference/grants/yield', json={'grant_keys': ['k']},
+                                           headers={'X-Samcloud-Inference-Binding': 'attempt-two'})
+            self.assertEqual(other.status_code, 404)
+            own = await self.client.post('/v1/inference/grants/yield', json={'grant_keys': ['k']}, headers=one)
+            self.assertEqual(own.status_code, 200, own.text)
+            self.assertEqual(own.json()['grants'][0]['outcome'], 'queued')
+
     async def test_execution_grant_cannot_be_changed_to_a_stint_by_yielding(self):
         response = await self.client.post('/v1/inference/grants', json={
             'key': 'execution', 'model': 'qwen', 'lifetime': 'execution'})

@@ -82,6 +82,73 @@ class StintJournal(unittest.TestCase):
         self.a.request_yield(first['id'], 'creative')
         self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
 
+    def test_owner_gone_sends_an_idle_turn_to_the_back(self):
+        # Event-only policy: nothing but the owner's exit can move this turn.
+        self.a.stint_policy = StintPolicy()
+        first, call = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish()
+        self.assertIsNone(self.a.dispatch_next('gpu'))
+        result, = self.a.yield_by_keys('creative', [first['client_key']])
+        self.assertEqual((result['outcome'], result['state'], result['yield_requested']),
+                         ('yielded', 'queued', False))
+        self.assertEqual(self.a.get(first['id'], 'creative')['handoff_reason'], 'explicit_yield')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+        self.assertEqual(self.a.execution(call['id'], 'creative')['state'], 'complete')
+
+    def test_owner_gone_drains_running_work_without_cancelling_it(self):
+        first, call = self.queued()
+        other, _ = self.queued('assistant')
+        self.a.dispatch_next('gpu')
+        result, = self.a.yield_by_keys('creative', [first['client_key']])
+        self.assertEqual((result['outcome'], result['state'], result['yield_requested']),
+                         ('yield_requested', 'granted', True))
+        self.assertEqual(self.a.execution(call['id'], 'creative')['state'], 'running')
+        self.assertIsNone(self.a.dispatch_next('gpu'))
+        self.a.finish(call['id'], {'answer': 'done'})
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
+    def test_owner_gone_needs_no_call_key_and_gives_up_a_parked_place(self):
+        first, _ = self.queued()
+        self.finish()
+        other, _ = self.queued('assistant')
+        parked = self.a.get(first['id'], 'creative')
+        self.a.db.execute("UPDATE grants SET state='queued',handoff_reason='external_wait',"
+                          "idle_since=? WHERE id=?", (self.now, first['id']))
+        self.assertLess(parked['queue_order'], self.a.get(other['id'], 'assistant')['queue_order'])
+        result, = self.a.yield_by_keys('creative', [first['client_key']])
+        self.assertEqual(result['outcome'], 'yielded')
+        row = self.a.get(first['id'], 'creative')
+        self.assertEqual(row['handoff_reason'], 'explicit_yield')
+        self.assertGreater(row['queue_order'], self.a.get(other['id'], 'assistant')['queue_order'])
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
+    def test_owner_gone_cannot_touch_another_owners_grant(self):
+        first, call = self.queued()
+        self.finish()
+        result, = self.a.yield_by_keys('assistant', [first['client_key']])
+        self.assertEqual(result, {'grant_key': first['client_key'], 'outcome': 'unknown'})
+        row = self.a.get(first['id'], 'creative')
+        self.assertEqual((row['state'], row['yield_requested'], row['handoff_reason']),
+                         ('granted', 0, None))
+
+    def test_owner_gone_is_idempotent(self):
+        first, _ = self.queued()
+        execution = self.a.submit('creative', 'turn-execution', 'gpu', 'qwen', lifetime='execution')
+        other, _ = self.queued('assistant')
+        self.finish()
+        keys = [first['client_key'], first['client_key'], 'never-submitted', execution['client_key']]
+        once = self.a.yield_by_keys('creative', keys)
+        self.assertEqual([r['outcome'] for r in once], ['yielded', 'unknown', 'not_a_stint'])
+        order = self.a.get(first['id'], 'creative')['queue_order']
+        twice = self.a.yield_by_keys('creative', keys)
+        self.assertEqual([r['outcome'] for r in twice], ['already_yielded', 'unknown', 'not_a_stint'])
+        self.assertEqual(self.a.get(first['id'], 'creative')['queue_order'], order)
+        self.a.request_release(first['id'], 'creative')
+        self.assertEqual(self.a.yield_by_keys('creative', [first['client_key']])[0]['outcome'], 'ended')
+        with self.assertRaises(ValueError):
+            self.a.yield_by_keys('creative', [''])
+
     def test_lifecycle_event_is_fenced_to_its_call_not_a_later_call(self):
         first, _ = self.queued()
         self.finish()
