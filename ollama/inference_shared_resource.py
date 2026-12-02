@@ -140,7 +140,7 @@ class ResourceHandoff:
 
     def _turn_hold(self):
         source = getattr(self.runtime, 'capacity_source', None)
-        return source is not None and source.turn_hold(self.resource)
+        return source is not None and source.turn_hold(self.resource, for_service=True)
 
     async def _retire_natives(self):
         """Idle-resident native workers end through their own stop -> reconcile path."""

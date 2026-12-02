@@ -81,14 +81,15 @@ class ManagerCapacitySource:
             if lifecycle is not None:
                 yield model, lifecycle
 
-    def turn_hold(self, resource):
+    def turn_hold(self, resource, *, for_service=False):
         """Whether this gateway's turn still holds the resource.
 
         The queue holds the lease for a turn: every call, tool round and
         dependency (compaction, vision) until the turn yields, is released or
         its stint idle grace lapses. In-flight provider work always holds.
         Keep-alive residency alone does not: once no turn holds the device, a
-        queued foreign service may take it.
+        queued foreign service may take it. for_service: a turn parked on its
+        own external job does not hold against that service (ticket 1206).
         """
         manager = self.runtime.manager
         models = self.runtime.settings.models
@@ -102,7 +103,8 @@ class ManagerCapacitySource:
             return False
         if getattr(queue, 'held_claims', None):
             return True
-        return queue.supervisor.journal.turn_held(resource)
+        journal = queue.supervisor.journal
+        return journal.turn_held(resource, for_service=True) if for_service else journal.turn_held(resource)
 
     def native_resident(self, model):
         """A native worker just went idle-resident after a confirmed call.
@@ -376,7 +378,8 @@ class ManagerCapacitySource:
                     resident = manager.models or any(
                         lifecycle.active or lifecycle.resident is not None
                         for _, lifecycle in self.native_lifecycles(resource))
-                    if (foreign is not None and resident and not self.turn_hold(resource)) or own_debt:
+                    if (foreign is not None and resident
+                            and not self.turn_hold(resource, for_service=True)) or own_debt:
                         handoff.begin()  # pause before any available publication
                         return
                     from .manager import VLM_MODELS
