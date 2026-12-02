@@ -11,7 +11,7 @@ HEADER = 'X-Samcloud-Inference-Binding'
 # Only the existing durable inference contract is available through a binding.
 _ROUTES = {
     'GET': re.compile(r'/v1/inference/(?:capabilities|grants/[a-f0-9]{32}|executions/[a-f0-9]{32}(?:/events)?)'),
-    'POST': re.compile(r'/v1/inference/(?:grants|yield|grants/[a-f0-9]{32}/(?:release|yield|executions))'),
+    'POST': re.compile(r'/v1/inference/(?:grants|yield|grants/yield|grants/[a-f0-9]{32}/(?:release|yield|executions))'),
 }
 
 

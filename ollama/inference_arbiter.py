@@ -961,6 +961,64 @@ class Arbiter:
                 return dict(self.db.execute('SELECT * FROM grants WHERE id=?', (row['id'],)).fetchone())
             return self._request_yield(row)
 
+    def yield_by_keys(self, owner, grant_keys):
+        """The owner's process is gone: hand off every stint it holds by key.
+
+        Sent once, on the event of the owning client process ending (its
+        launcher saw it exit), never on a clock. There is no call-key fence:
+        the dead owner cannot name its current call, and nothing it could
+        still submit is outstanding. There is no parking either: a gone
+        process is not waiting on its own job, so a parked place is given up
+        too. Running or uncertain work is never cancelled; it drains and then
+        hands off (yield_requested). Unknown keys, another owner's keys and
+        grants already yielded or ended are reported, not refused, so a
+        repeated or late event is harmless.
+        """
+        required(owner)
+        if not isinstance(grant_keys, (tuple, list)) or len(grant_keys) > 64:
+            raise ValueError('bounded grant keys required')
+        for key in grant_keys:
+            required(key)
+        results = []
+        with self.transaction():
+            for key in dict.fromkeys(grant_keys):
+                row = self.db.execute('SELECT * FROM grants WHERE owner=? AND client_key=?',
+                                      (owner, key)).fetchone()
+                if row is None:
+                    # Same answer for nonexistent and other-owner keys.
+                    results.append({'grant_key': key, 'outcome': 'unknown'})
+                    continue
+                if row['lifetime'] != 'work_session':
+                    outcome = 'not_a_stint'  # execution grants end with their call
+                elif row['state'] in ('released', 'cancelled') or row['release_requested']:
+                    outcome = 'ended'
+                elif (row['state'] == 'queued'
+                        and row['handoff_reason'] in ('external_wait', 'external_return')):
+                    # A parked place is kept for an owner coming back from its
+                    # own job. This owner will not come back.
+                    self._close_parent_continuations(row['id'])
+                    self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,
+                        idle_since=NULL,yield_requested=0,handoff_reason='explicit_yield',updated=?
+                        WHERE id=?""", (self._next_order(), time.time(), row['id']))
+                    outcome = 'yielded'
+                elif row['state'] == 'queued' and row['handoff_reason'] == 'explicit_yield':
+                    outcome = 'already_yielded'
+                else:
+                    # Idle goes to the back; running/uncertain drains first.
+                    self._request_yield(row)
+                    after = self._owned(row['id'], owner)
+                    if after['yield_requested']:
+                        outcome = 'yield_requested'
+                    elif row['state'] == 'granted' or after['queue_order'] != row['queue_order']:
+                        outcome = 'yielded'
+                    else:
+                        outcome = 'queued'  # waiting for admission; holds nothing
+                row = self._owned(row['id'], owner)
+                results.append({'grant_key': key, 'outcome': outcome, 'id': row['id'],
+                                'resource': row['resource'], 'state': row['state'],
+                                'yield_requested': bool(row['yield_requested'])})
+        return results
+
     def _ended_with_tool_calls(self, execution_id):
         """True only when the saved terminal output affirmatively ended in tool calls."""
         row = self.db.execute('SELECT result FROM executions WHERE id=?', (execution_id,)).fetchone()

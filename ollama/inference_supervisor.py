@@ -211,6 +211,13 @@ class Supervisor:
         self.pump(grant['resource'])
         return self.journal.get(grant['id'], owner)
 
+    def yield_by_keys(self, owner, grant_keys):
+        """Owner process ended: hand off its stints, then let the next run."""
+        results = self.journal.yield_by_keys(owner, grant_keys)
+        for resource in dict.fromkeys(r['resource'] for r in results if 'resource' in r):
+            self.pump(resource)
+        return results
+
     async def observe(self, execution_id, owner, interval=0.05):
         """Wait for a saved state. Cancelling an observer does not cancel work.
 

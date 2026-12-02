@@ -29,6 +29,11 @@ class CallRequest(BaseModel):
     yield_grant_keys: list[str] = Field(default_factory=list, max_length=32)
 
 
+class OwnerGone(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    grant_keys: list[str] = Field(min_length=1, max_length=64)
+
+
 class LifecycleYield(BaseModel):
     model_config = ConfigDict(extra='forbid')
     grant_key: str = Field(min_length=1, max_length=512)
@@ -114,6 +119,15 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
     @router.post('/yield')
     async def lifecycle_yield(body: LifecycleYield, request: Request):
         return invoke(supervisor.yield_by_key, checked_owner(request, client_key=body.grant_key), body.grant_key, body.expected_call_key)
+
+    @router.post('/grants/yield')
+    async def owner_gone(body: OwnerGone, request: Request):
+        # The owning client process ended (its launcher saw the exit). Each key
+        # is checked like any key-addressed call; unknown keys are reported.
+        identity = owner(request)
+        for key in body.grant_keys:
+            checked_owner(request, client_key=key)
+        return {'grants': invoke(supervisor.yield_by_keys, identity, body.grant_keys)}
 
     @router.get('/grants/{grant_id}')
     async def grant(grant_id: str, request: Request):
