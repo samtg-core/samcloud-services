@@ -249,6 +249,59 @@ class StintJournal(unittest.TestCase):
         self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], first['id'])
         self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
 
+    # Sam, ticket 1206 (2026-12-02 10:09): no clock on work in use. With no
+    # idle grace configured, a parked turn keeps its place for as long as its
+    # tool or its own job takes, and a turn that ends still hands off.
+
+    def test_without_a_grace_a_mid_turn_wait_still_parks(self):
+        self.a.stint_policy = StintPolicy()
+        first, _ = self.queued()
+        self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        row = self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual((row['state'], row['handoff_reason']), ('granted', 'external_wait'))
+        self.assertFalse(self.a.turn_held('gpu', for_service=True))
+        self.assertTrue(self.a.turn_held('gpu'))
+
+    def test_without_a_grace_a_parked_place_has_no_clock(self):
+        self.a.stint_policy = StintPolicy()
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        order = self.a.get(first['id'], 'creative')['queue_order']
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        # Its own job takes the device (the model reads unavailable) ...
+        self.assertIsNone(self.a.dispatch_next('gpu', permitted_model=lambda *_: False))
+        self.now += 86400 * 3  # ... and runs for three days.
+        self.assertIsNone(self.a.next_handoff_at('gpu'))
+        self.assertIsNone(self.a.dispatch_next('gpu'))  # the other turn still waits
+        row = self.a.get(first['id'], 'creative')
+        self.assertEqual((row['state'], row['queue_order'], row['handoff_reason']),
+                         ('queued', order, 'external_wait'))
+        self.a.enqueue(first['id'], 'creative', 'two', {})
+        item = self.a.dispatch_next('gpu')
+        self.assertEqual(item['grant']['id'], first['id'])
+        self.assertEqual(item['grant']['handoff_reason'], 'external_return')
+        self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
+
+    def test_without_a_grace_a_finished_turn_still_hands_off(self):
+        self.a.stint_policy = StintPolicy()
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='stop')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
+    def test_without_a_grace_a_released_parked_turn_frees_its_place(self):
+        self.a.stint_policy = StintPolicy()
+        first, _ = self.queued()
+        other, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertIsNone(self.a.dispatch_next('gpu', permitted_model=lambda *_: False))
+        self.a.request_release(first['id'], 'creative')
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], other['id'])
+
     def test_released_parked_turn_frees_its_place(self):
         first, _ = self.queued()
         other, _ = self.queued('assistant')

@@ -75,10 +75,11 @@ deploy prints that exact command.
 
 ## Why the files are what they are
 
-- Obelisk's `stint_policy.idle_grace_seconds` is 300, the same as Slice's. A
-  conversation keeps scheduling preference across the gaps a turn spends on
-  tools and compaction (docs 429 and 768). At 30 seconds, a slow tool round
-  lost the turn.
+- Neither host sets `stint_policy.idle_grace_seconds`. A turn keeps its place
+  across the gaps it spends on tools, compaction and its own jobs until it
+  calls again or yields: no clock on work in use (Sam, ticket 1206, 2 Dec
+  2026). It was 300; a 300 s timer turned a turn waiting on its own job into
+  a slow success instead of a visible deadlock, and a long tool lost its turn.
 - Obelisk serves `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` with an 8192 MB
   reservation, so seats running on Obelisk read images there too. The gateway
   starts `mlx_vlm.server` from `~/code/mlx-vlm-server/.venv` when it is needed.
