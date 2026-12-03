@@ -58,14 +58,16 @@ from .manager import (
     ModelManager, Backend, VLM_PORT, VLM_MODELS, hf_model_installed,
     match_vlm_model, match_gguf_model, match_exo_tier,
     WHISPER_MODELS, WHISPER_ALIASES, WHISPER_DEFAULT, match_whisper_model,
+    match_embed_model, EMBED_MODELS, EMBED_DEFAULT, EMBED_MAX_BATCH,
 )
-from .manager import TranscriberBusy
+from .manager import TranscriberBusy, EmbedBusy
 from .exo_client import ExoUnavailable, ExoRequestFailed, ExoStalled
 from .ollama_client import OllamaStalled, OllamaRequestTimeout, OllamaRefused, OllamaBackendError
 from .samcloud import SamcloudClient
 from .ollama_client import OllamaClient
 from .llama_client import LlamaServerClient
 from .whisper_client import WhisperUnavailable, WhisperFailed
+from .embed_client import EmbedUnavailable, EmbedFailed
 
 logging.basicConfig(
     level=logging.INFO,
@@ -559,6 +561,44 @@ class ChatRequest(BaseModel):
         """Raw-input verdict, else the parsed values (a model built without a dict)."""
         return self._reasoning_problem or reasoning_request_error(
             {"reasoning_effort": self.reasoning_effort, "max_tokens": self.max_tokens})
+
+class EmbeddingRequest(BaseModel):
+    """OpenAI-shaped embeddings request.
+
+    `input` is a list of either a string or a {"file_id": N} / {"text": "..."}
+    dict. A bare string is accepted as text, the same tolerance OpenAI gives.
+    """
+
+    model: str = EMBED_DEFAULT
+    input: list = []
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if isinstance(self.input, str):
+            self.input = [self.input]
+        if not isinstance(self.input, list) or not self.input:
+            raise ValueError("input must be a non-empty list")
+        for i in self.input:
+            if isinstance(i, str):
+                continue
+            if isinstance(i, dict):
+                keys = set(i.keys())
+                keys = keys & {"text", "file_id"}
+                if keys != set(i.keys()) or len(keys) != 1:
+                    raise ValueError(
+                        "input entries must be a string, {text: ...} or {file_id: ...}"
+                    )
+                v = next(iter(i.values()))
+                if keys == {"text"} and (not isinstance(v, str) or not v.strip()):
+                    raise ValueError("text must be a non-empty string")
+                if keys == {"file_id"} and (type(v) is not int or v < 1):
+                    raise ValueError("file_id must be a positive integer")
+                continue
+            raise ValueError(
+                "input entries must be a string, {text: ...} or {file_id: ...}"
+            )
+        return self
+
 
 class CompletionRequest(BaseModel):
     model: str
@@ -1569,19 +1609,20 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
 
     # Check already-loaded models (exact then partial match)
     matched_name = None
-    if model_name in mgr.models and mgr.models[model_name].backend != Backend.WHISPER:
+    if model_name in mgr.models and mgr.models[model_name].backend not in (Backend.WHISPER, Backend.EMBED):
         matched_name = model_name
     else:
         lower = model_name.lower()
         for name in mgr.models:
-            # A resident transcription model is skipped, not matched. It shares
-            # `mgr.models` so that leases, cooldown, status and shutdown cover
-            # it for free, which also puts it in reach of this substring scan —
-            # and a chat request for "whisper-large-v3-turbo", or for anything
-            # whose name is a substring of it, would be routed to a backend
-            # that has no chat route at all. Asserted by
-            # test_whisper_routing.py case [chat-cannot-reach-whisper].
-            if mgr.models[name].backend == Backend.WHISPER:
+            # A resident transcription or embedding model is skipped, not
+            # matched. It shares `mgr.models` so that leases, cooldown, status
+            # and shutdown cover it for free, which also puts it in reach of
+            # this substring scan — and a chat request for "whisper-large-v3-turbo"
+            # or "siglip-so400m-patch14-384", or anything whose name is a
+            # substring of it, would be routed to a backend that has no chat
+            # route at all. Asserted by test_whisper_routing.py case
+            # [chat-cannot-reach-whisper] and test_embed_routing.py case 2.
+            if mgr.models[name].backend in (Backend.WHISPER, Backend.EMBED):
                 continue
             if lower in name.lower():
                 matched_name = name
@@ -2909,6 +2950,61 @@ def _as_verbose_json(result: dict, granularities: set[str]) -> dict:
 # Both the read and the claim happen here, on the loop, under the lock, so there
 # is no window between them. asyncio.Lock takes no loop at construction from 3.10
 # on, so a module-level one is safe.
+# Same rule as `_whisper_gate`, kept apart so the two name spaces cannot leak
+# into each other. The embedding route claims in_flight inside the gate, mirroring
+# the transcription route.
+_embed_gate = asyncio.Lock()
+
+
+async def _resolve_embed(model: str):
+    """The embedding model, loaded if it is not already resident.
+
+    Separate from `_resolve_model` on purpose, exactly like the transcription
+    resolver: neither a chat model nor a whisper model can serve an embedding.
+    """
+    match = match_embed_model(model)
+    if match is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unknown_embedding_model",
+                "message": f"{model!r} is not an embedding model on this box",
+                "available": sorted(EMBED_MODELS),
+            },
+        )
+    model_id = match[0]
+    try:
+        # In a thread: the load spawns a process and polls it for up to
+        # EMBED_STARTUP_TIMEOUT seconds.
+        return await asyncio.to_thread(mgr.load_embed_model, model_id)
+    except capacity.DeviceInUse as e:
+        raise _device_in_use_503(e)
+    except capacity.InsufficientCapacity as e:
+        raise _capacity_503(e)
+    except EmbedBusy as e:
+        log.info(f"Refusing a swap to {model_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "embed_busy",
+                "message": str(e),
+                "resident": next(
+                    (n for n, mm in mgr.models.items()
+                     if mm.backend == Backend.EMBED),
+                    None,
+                ),
+                "retry_after_s": 30,
+            },
+            headers={"Retry-After": "30"},
+        )
+    except RuntimeError as e:
+        log.error(f"embed load failed for {model_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+
+
 _whisper_gate = asyncio.Lock()
 
 
@@ -3154,6 +3250,277 @@ async def create_transcription(
             log.warning(f"could not remove {spooled}: {e}")
 
     return _format_transcription_result(mm,result,fmt,granularities)
+
+
+# -- Embeddings --
+#
+# POST /v1/embeddings. The shape is OpenAI's, because that is the shape a
+# client already written against it expects, and so the text and image inputs
+# sit in ONE array as one caller asks for them.
+#
+# Two input kinds, both through the same encoder, both in caller order:
+#
+#   {"model": "siglip-so400m-patch14-384",
+#    "input": [
+#      {"file_id": 42},          # a plane file, read with the caller's bearer
+#      {"text": "a sentence"}     # text
+#    ]}
+#
+# `file_id` reads through /api/v1/files/<id>/raw with the CALLER's bearer, the
+# same call the coordinator makes with its own owner credential. The gateway
+# never sees the file's bytes before the caller's token has been verified —
+# an unauthenticated request is refused by the middleware before this route
+# is reached — so there is nothing to re-check here, and the route deliberately
+# forwards the header verbatim.
+
+@app.post("/v1/embeddings")
+async def embeddings(req: EmbeddingRequest, http_request: Request = None):
+    """OpenAI-shaped embeddings. One vector per input, in input order."""
+    file_inputs = [i for i in req.input if isinstance(i, dict) and "file_id" in i]
+    text_inputs = [i for i in req.input if isinstance(i, dict) and "text" in i]
+
+    # A plain string is accepted as a text input — OpenAI's own shape — rather
+    # than refusing it and making every existing client fix its body.
+    for i in req.input:
+        if isinstance(i, str):
+            text_inputs.append({"text": i})
+    text_inputs = [i for i in text_inputs if "text" in i]
+
+    if not file_inputs and not text_inputs:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "empty_input",
+                "message": "input must name at least one file_id or text",
+            },
+        )
+
+    if len(req.input) > EMBED_MAX_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "batch_too_large",
+                "message": f"input asks for {len(req.input)} embeddings; max is {EMBED_MAX_BATCH}",
+                "limit": EMBED_MAX_BATCH,
+            },
+        )
+
+    # Read the inputs FIRST, before any lease. A file the caller cannot read
+    # must answer 4xx before a 3.7 GB model boot — the load is the expensive
+    # step, and it is the one a bad request must not cost.
+    spooled: list[Path] = []
+    try:
+        raw_paths, raw_texts = await _read_embed_inputs(req.input, http_request, spooled)
+    except HTTPException:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "input_unreadable", "message": str(e)},
+        )
+
+    # Now the model, inside the gate, with in_flight held for the length of
+    # the call — the same rule the transcription route follows. A load failure
+    # is also a spool failure: an unreadable file is gone by now, and a load
+    # that raises must not leave a 3.7 GB spool behind. The `finally` below
+    # unlinks on every path.
+    try:
+        async with _embed_gate:
+            mm = await _resolve_embed(req.model)
+            mm.in_flight += 1
+    except HTTPException:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+    try:
+        result = await mgr.embed.embed(
+            paths=[str(p) for p in raw_paths], texts=raw_texts
+        )
+    except EmbedUnavailable as e:
+        log.error(f"embed child unreachable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+    except EmbedFailed as e:
+        if e.status in (400, 404, 422):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "undecodable_input", "message": str(e)},
+            )
+        log.error(f"embed child failed ({e.status}): {e}")
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "embed_failed", "message": str(e)},
+        )
+    finally:
+        mm.in_flight -= 1
+        mm.last_used = time.time()
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    # Re-assemble in the CALLER's order, not the child's. The child returns
+    # `paths` and `texts` as two arrays and nothing links them to the input
+    # entries — that is exactly the order-preservation the shape promises, so
+    # it is the gateway's job to join them back up.
+    data = []
+    path_iter = iter(result.get("paths") or [])
+    text_iter = iter(result.get("texts") or [])
+    for item in req.input:
+        if isinstance(item, str):
+            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
+        elif "file_id" in item:
+            data.append({"object": "embedding", "index": len(data), "embedding": next(path_iter)})
+        elif "text" in item:
+            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
+
+    return {
+        "object": "list",
+        "model": mm.name,
+        "data": data,
+        "usage": {"prompt_tokens": sum(len(str(i)) for i in req.input), "total_tokens": sum(len(str(i)) for i in req.input)},
+    }
+
+
+async def _read_embed_inputs(inputs, http_request, spooled):
+    """Fetch each plane file with the caller's bearer; spool it; return its path.
+
+    Every file is spooled here, NOT in the child: the child reads a path it was
+    given and no body, so the caller's bearer and the spool are both gateway-
+    side. A file that cannot be read is a 4xx before the model is loaded —
+    an unreadable file must not cost a 3.7 GB model boot.
+    """
+    raw_paths, raw_texts = [], []
+    # The bearer is needed only for plane files. A text-only request never
+    # touches the plane, so it must not ask for one — the middleware has
+    # already verified the token when auth is enabled.
+    needs_file = any(isinstance(i, dict) and "file_id" in i for i in inputs)
+    auth = http_request.headers.get("Authorization") if http_request else None
+    if needs_file and not auth:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "missing_bearer", "message": "no Authorization header"},
+        )
+
+    config.EMBED_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+    for item in inputs:
+        if isinstance(item, str):
+            raw_texts.append(item)
+            continue
+        if "text" in item:
+            raw_texts.append(item["text"])
+            continue
+        if "file_id" not in item:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "bad_input_entry", "message": "input entries must be a string, {text: ...} or {file_id: ...}"},
+            )
+        file_id = item["file_id"]
+        if type(file_id) is not int or file_id < 1:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "bad_file_id", "message": "file_id must be a positive integer"},
+            )
+        raw = await _fetch_file_raw(file_id, auth)
+        try:
+            fd, tmp = tempfile.mkstemp(dir=config.EMBED_SPOOL_DIR, suffix=".bin")
+        except OSError:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "spool_failed", "message": "could not spool the file"},
+            )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(raw)
+        except BaseException:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "spool_failed", "message": "could not spool the file"},
+            )
+        raw_paths.append(Path(tmp))
+        spooled.append(Path(tmp))
+    return raw_paths, raw_texts
+
+
+async def _fetch_file_raw(file_id, auth):
+    """Read one plane file with the caller's bearer.
+
+    Exactly the coordinator's read, minus the owner check (this is a caller's
+    own file, and the middleware has already verified the token): GET
+    /api/v1/files/<id>/raw. Bounded, like every plane read here.
+    """
+    url = f"{config.SC_BASE}/files/{file_id}/raw"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            async with client.stream(
+                "GET", url, headers={"Authorization": auth, "Accept": "application/json"}
+            ) as resp:
+                if resp.status_code != 200:
+                    if resp.status_code in (401, 403):
+                        raise HTTPException(
+                            status_code=403,
+                            detail={"error": "file_not_readable", "message": "the caller did not have access to this file"},
+                        )
+                    if resp.status_code == 404:
+                        raise HTTPException(
+                            status_code=404,
+                            detail={"error": "file_not_found", "message": "no such plane file"},
+                        )
+                    raise HTTPException(
+                        status_code=502,
+                        detail={"error": "file_read_failed", "message": f"plane returned {resp.status_code}"},
+                    )
+                raw = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(raw) + len(chunk) > 32 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413,
+                            detail={"error": "file_too_large", "message": "file exceeds 32MB"},
+                        )
+                    raw.extend(chunk)
+                return bytes(raw)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "file_read_unavailable", "message": str(e)},
+        )
+
 
 
 def _format_transcription_result(mm, result, fmt, granularities):
