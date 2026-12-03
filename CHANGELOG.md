@@ -1,5 +1,26 @@
 # Changelog & Working Notes
 
+## Unreleased — a second lane admits past a head waiting on the first
+
+The second inkling lane on Obelisk didn't run beside the first. Parallel
+admission only looked at the head of the resource's queue, and returned
+nothing when the head's model was already running. On 3 Dec at 21:44 UTC
+hermes-producer's first lane-B call (`74dbe6e4`) queued fourth, behind two
+hermes-samcloud calls and one hermes-creative call. Those had been waiting on
+lane A since 18:49, behind hermes-obelisk's turn. All three refused, so lane B
+sat idle while capacity read `available / cold_fit` for `-b`.
+
+`_parallel_candidate` now passes over ready grants whose model is already
+running. It takes the first ready grant on another model:
+- a grant waiting on a running model keeps its place for that model;
+- grants on one model never overtake each other;
+- the first grant on another model still has to pass the capacity check. If it
+  is refused, nothing behind it skips it.
+
+The named-pair continuation path is unchanged. Tests:
+`ollama/test_parallel_admission.py`, 3 new; all three fail without the change.
+Task 1796.
+
 ## Unreleased — a second inkling lane on Obelisk
 
 Obelisk had one Splash worker for the crew's main model, so one long turn held
