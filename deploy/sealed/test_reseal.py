@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,8 @@ class ResealTest(unittest.TestCase):
         (self.live / 'ordinary-queue.json').write_text('{"models": {}}')
         self.ordinary = self.tmp / 'ordinary-queue.json'
         self.ordinary.write_text('{"models": {"small": "r"}}')
+        os.chmod(self.live, 0o500)  # live compositions are sealed read-only, as on the hosts
+        self.addCleanup(os.chmod, self.live, 0o700)
 
     def reseal(self, *extra):
         dst = self.tmp / 'new'
@@ -111,6 +114,7 @@ class ResealTest(unittest.TestCase):
         self.assertEqual(value((dst / 'gateway.py').read_text(), 'PINS')['worker-b.json'], digest(dst / 'worker-b.json'))
         self.assertFalse(os.stat(dst / 'worker-b.json').st_mode & 0o222)
         self.assertFalse((self.live / 'worker-b.json').exists())
+        self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o500)
 
     def test_a_new_config_nothing_pins_is_refused(self):
         worker = self.tmp / 'worker-b.json'
