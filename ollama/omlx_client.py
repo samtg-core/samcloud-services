@@ -25,8 +25,18 @@ class ContextLengthRejected(Exception):
     """The local worker rejected a prompt above its context ceiling."""
 
 
-async def raise_known_rejection(response):
-    if response.status_code != 400 or response.headers.get('content-type', '').split(';', 1)[0] != 'application/json':
+class ModelMemoryRejected(Exception):
+    """oMLX refused to load or schedule the model for lack of memory."""
+
+
+async def raise_known_rejection(response, protocol='omlx'):
+    content_type = response.headers.get('content-type', '').split(';', 1)[0]
+    if protocol == 'omlx' and response.status_code == 507 and content_type == 'application/json':
+        # oMLX answers 507 only before scheduling: ModelTooLargeError and
+        # InsufficientMemoryError from engine_pool.get_engine, or a memory-
+        # pressure abort "before scheduling". Nothing was generated.
+        raise ModelMemoryRejected()
+    if response.status_code != 400 or content_type != 'application/json':
         return
     raw = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=4096):
@@ -135,7 +145,7 @@ async def chat(port, api_key, model, request, *, transport=None, reasoning_level
     async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=None) as client:
         async with client.stream('POST', f'http://127.0.0.1:{port}/v1/chat/completions',
                                  headers={'Authorization': 'Bearer ' + api_key}, json=body) as response:
-            await raise_known_rejection(response)
+            await raise_known_rejection(response, protocol)
             response.raise_for_status()
             yield response
 
@@ -206,12 +216,14 @@ class QueuedWorker:
             raise RuntimeError('Worker admission is unconfirmed')
         try:
             result = await capture_chat(binding, call['body'], self.journal, execution_id)
-        except (PrefillMemoryRejected, ContextLengthRejected) as error:
+        except (PrefillMemoryRejected, ContextLengthRejected, ModelMemoryRejected) as error:
             from .inference_supervisor import BackendEnded
 
             await self.lifecycle.finish(grant, binding)
             if isinstance(error, ContextLengthRejected):
                 code, detail = 'context_length_exceeded', 'oMLX rejected a prompt above its context limit'
+            elif isinstance(error, ModelMemoryRejected):
+                code, detail = 'model_memory_rejected', 'oMLX could not load the model in the memory available'
             else:
                 code, detail = 'prefill_memory_rejected', 'oMLX rejected prefill because available memory was too low'
             raise BackendEnded({'kind': 'error', 'status': 400, 'code': code, 'detail': detail}) from None
