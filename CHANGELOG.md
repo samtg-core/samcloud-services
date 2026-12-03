@@ -1,5 +1,34 @@
 # Changelog & Working Notes
 
+## Unreleased — a second inkling lane on Obelisk
+
+Obelisk had one Splash worker for the crew's main model, so one long turn held
+every seat's calls behind it. On 3 Dec hermes-obelisk's build turn held the
+lane for over 3 h, with three seats waiting behind it.
+
+The Obelisk composition now starts a second Splash worker,
+`inkling-2-mini:26b-splash-dflash2-128k-b`:
+- same weights and flags as the first;
+- port 18964, its own cache directory and engine key;
+- 61,440 MB in `queue.json` and `ordinary-queue.json`.
+
+The queue's existing `capacity_parallel` admits a call on one model while a
+call on the other runs, so a seat routed to `-b` advances beside a turn on the
+first lane. Measured on Obelisk at 21:18 UTC, with vision already on Slice:
+- the pool is 131,072 MB, with 69,632 MB free beside the first worker's lease;
+- the first engine's `phys_footprint` is 60 GB, its `--max-memory`;
+- GPU memory in use is 63.8 GB, against `iogpu.wired_limit_mb` 124,518.
+
+Two engines fit the gateway's own locked-envelope check with about 5.6 GB to
+spare. That leaves 8,192 MB of pool, so an Obelisk image job (18,432 MB) waits
+while both lanes are resident. Image's default is Slice.
+
+The worker list is fixed in the sealed launcher, so Obelisk now deploys with a
+launcher template (`deploy/hosts/obelisk/gateway.py`, `LAUNCHER=gateway.py`),
+as Slice does. `reseal.py` adds a `--config` the live composition lacks only
+when that template pins it; otherwise it still refuses. Tests:
+`deploy/sealed/test_reseal.py` (2 new; one fails without the change). Task 1796.
+
 ## Unreleased — compaction hands an unfinished request back as work in progress
 
 On 3 Dec hermes-samcloud's turn ran from 03:53 to 08:40 UTC without finishing
