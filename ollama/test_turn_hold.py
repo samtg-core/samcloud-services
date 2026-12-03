@@ -402,5 +402,91 @@ class BlockedDemandReleasesIdleWorker(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(lifecycle.request_release.called, released)
 
 
+class BlockedNativeDemandUnloadsIdleOllama(unittest.IsolatedAsyncioTestCase):
+    """Task 1796: an idle Ollama resident held the memory a native lane waited for."""
+
+    def setUp(self):
+        from unittest.mock import Mock
+        from .manager import Backend
+        self.pending, self.held, self.dependencies, self.active = [SPLASH], [], [], set()
+        journal = SimpleNamespace(pending_models=lambda resource: list(self.pending),
+                                  dependency_models=lambda resource: list(self.dependencies),
+                                  held_models=lambda resource: list(self.held),
+                                  has_active_model=lambda resource, model: model in self.active,
+                                  turn_held=lambda resource: bool(self.held),
+                                  capacity_event=lambda *args: None)
+        lifecycle = ReservedWorkerLifecycle(
+            SimpleNamespace(), FakeNativeWorker(WorkerBinding(15124, 'k', 'inventory', 'splash')),
+            model=SPLASH, resource='gpu', service_id='svc', memory_mb=100, ttl_seconds=3600,
+            keep_alive_seconds=300)
+        self.mm = SimpleNamespace(name=QWEN, backend=Backend.OLLAMA, managed=True, in_flight=0,
+                                  lease_id='qwen-lease')
+        self.manager = SimpleNamespace(models={QWEN: self.mm})
+        self.unload_result = None
+        def unload(model, *, require_confirmed):
+            # Nothing may be dispatched on the model while it is unloaded.
+            self.during = dict(self.source.last_model['gpu', model])
+            self.assertTrue(require_confirmed)
+            if self.unload_result is not None:
+                raise RuntimeError(self.unload_result)
+            del self.manager.models[model]
+            return {'status': 'unloaded', 'model': model}
+        self.manager.unload = Mock(side_effect=unload)
+        runtime = SimpleNamespace(
+            capacity=CapacityEvents({'gpu'}), manager=self.manager,
+            settings=SimpleNamespace(models={SPLASH: 'gpu', QWEN: 'gpu', INKLING: 'gpu'}),
+            queue=SimpleNamespace(supervisor=SimpleNamespace(journal=journal), held_claims={},
+                                  providers={SPLASH: QueuedWorker(SPLASH, journal, lifecycle)}))
+        self.source = ManagerCapacitySource(runtime, None)
+
+    async def release(self, blocked=SPLASH, reason='registry_queued'):
+        self.source.last_model.clear()
+        self.source.last_model['gpu', blocked] = {'state': 'unavailable', 'reason': reason}
+        await self.source.release_idle_ollama_for_blocked_native('gpu', self.source.epoch)
+
+    async def test_idle_ollama_resident_gives_way_to_a_waiting_native_lane(self):
+        for reason in ('registry_queued', 'physical_capacity', 'registry_capacity'):
+            with self.subTest(reason=reason):
+                self.manager.models[QWEN] = self.mm
+                self.manager.unload.reset_mock()
+                await self.release(reason=reason)
+                self.manager.unload.assert_called_once_with(QWEN, require_confirmed=True)
+                self.assertNotIn(QWEN, self.manager.models)
+                self.assertEqual(self.during, {'state': 'unavailable',
+                    'reason': 'yielding_to_blocked_native', 'revision': self.during['revision']})
+
+    async def test_a_resident_that_any_call_still_holds_does_not_yield(self):
+        cases = {
+            'in flight': lambda: setattr(self.mm, 'in_flight', 1),
+            'held turn owns the model': lambda: self.held.append(QWEN),
+            'waiting dependency': lambda: self.dependencies.append(QWEN),
+            'active durable execution': lambda: self.active.add(QWEN),
+            'its own queued demand': lambda: self.pending.append(QWEN),
+            'not ours to stop': lambda: setattr(self.mm, 'managed', False),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                arrange()
+                await self.release()
+                self.manager.unload.assert_not_called()
+                self.assertIn(QWEN, self.manager.models)
+
+    async def test_only_a_capacity_blocked_native_lane_takes_the_memory(self):
+        for blocked, reason in ((SPLASH, 'work_mode'), (INKLING, 'registry_queued')):
+            with self.subTest(blocked=blocked, reason=reason):
+                self.setUp()
+                self.pending = [blocked]
+                await self.release(blocked, reason)
+                self.manager.unload.assert_not_called()
+
+    async def test_an_unconfirmed_unload_keeps_the_model_and_withdraws_it(self):
+        self.unload_result = 'Backend unload requires reconciliation'
+        await self.release()
+        self.assertIn(QWEN, self.manager.models)
+        self.assertEqual(self.source.last_model['gpu', QWEN]['reason'],
+                         'yielding_to_blocked_native_unconfirmed')
+        self.assertEqual(self.source.last_model['gpu', QWEN]['state'], 'unknown')
+
 if __name__ == '__main__':
     unittest.main()

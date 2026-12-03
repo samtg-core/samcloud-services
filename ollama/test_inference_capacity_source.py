@@ -106,6 +106,84 @@ class CapacitySource(unittest.IsolatedAsyncioTestCase):
                 await self.source.refresh(self.physical)
                 self.assertFalse(self.runtime.capacity.permitted('gpu'))
 
+    def ollama_resident(self, running):
+        """A resident Ollama model, with the runner inventory the test names (task 1796)."""
+        from unittest.mock import Mock
+        from .manager import Backend
+        self.resident()
+        mm = self.manager.models['qwen']
+        mm.backend, mm.managed, mm.in_flight = Backend.OLLAMA, True, 0
+        self.during = None
+        def unload(model, *, require_confirmed):
+            self.during = dict(self.source.last_model['gpu', model])
+            del self.manager.models[model]
+            self.rows = [self.receipt|{'status': 'released'}]
+            self.resource.update(available_memory_mb=10000, leases=[])
+            return {'status': 'unloaded', 'model': model}
+        self.manager.unload = Mock(side_effect=unload)
+        self.running = running
+        def listing():
+            if isinstance(self.running, Exception):
+                raise self.running
+            return self.running
+        self.manager.ollama = SimpleNamespace(list_running=listing)
+        return mm
+
+    async def test_dead_runner_is_no_longer_counted_resident(self):
+        self.ollama_resident([{'name': 'qwen'}])
+        await self.source.refresh(self.physical)
+        self.assertTrue(self.binding.ready('qwen'))
+        self.assertEqual(self.source.last_model['gpu', 'qwen']['reason'],
+                         'resident_reserved_with_headroom')
+        self.running = [{'name': 'other-model'}]  # Ollama dropped it on its own keep_alive
+        await self.source.refresh(self.physical)
+        self.manager.unload.assert_called_once_with('qwen', require_confirmed=True)
+        self.assertNotIn('qwen', self.manager.models)
+        self.assertEqual(self.during['state'], 'unavailable')
+        self.assertEqual(self.during['reason'], 'resident_runner_absent')
+        self.assertNotEqual(self.source.last_model['gpu', 'qwen']['reason'],
+                            'resident_reserved_with_headroom')
+        # The next pass retires the ended residency and offers a cold load.
+        await self.source.refresh(self.physical)
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertEqual(self.actor.store.snapshot(self.binding.allocation('qwen'))['state'], 'retired')
+
+    async def test_unconfirmed_or_present_runner_keeps_the_resident(self):
+        for running in (None, RuntimeError('ollama ps failed'), [{'name': 'qwen'}],
+                        [{'name': 'qwen:latest'}], ['not-a-row'], {'models': []}):
+            with self.subTest(running=running):
+                self.manager.models.clear()
+                self.ollama_resident(running)
+                await self.source.refresh(self.physical)
+                self.manager.unload.assert_not_called()
+                self.assertIn('qwen', self.manager.models)
+                self.assertEqual(self.source.last_model['gpu', 'qwen']['reason'],
+                                 'resident_reserved_with_headroom')
+
+    async def test_dead_runner_still_held_by_a_call_keeps_its_lease(self):
+        self.held, self.active, self.dependencies = [], set(), []
+        journal = SimpleNamespace(
+            has_active_model=lambda resource, model: model in self.active,
+            held_models=lambda resource: list(self.held),
+            dependency_models=lambda resource: list(self.dependencies),
+            pending_models=lambda resource: [], turn_held=lambda resource: bool(self.held),
+            capacity_event=lambda *args: None)
+        self.runtime.queue = SimpleNamespace(supervisor=SimpleNamespace(journal=journal), held_claims={})
+        cases = {
+            'in flight': lambda mm: setattr(mm, 'in_flight', 1),
+            'held turn': lambda mm: self.held.append('qwen'),
+            'active execution': lambda mm: self.active.add('qwen'),
+            'waiting dependency': lambda mm: self.dependencies.append('qwen'),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(name):
+                self.held, self.active, self.dependencies = [], set(), []
+                self.manager.models.clear()
+                arrange(self.ollama_resident([]))
+                await self.source.refresh(self.physical)
+                self.manager.unload.assert_not_called()
+                self.assertIn('qwen', self.manager.models)
+
     async def test_cold_whisper_fit_matches_loader_and_respects_larger_budget(self):
         from unittest.mock import Mock
         from .manager import match_whisper_model

@@ -1,5 +1,52 @@
 # Changelog & Working Notes
 
+## Unreleased — an idle Ollama model gives way to a waiting native lane
+
+With two native inkling lanes on Obelisk, one idle Ollama model starved a lane.
+On 3 Dec hermes-creative ran a turn on `qwen3.8:27b-mlx`, and its grant was
+released at 22:12 UTC. Two faults then kept lane B
+(`inkling-2-mini:26b-splash-dflash2-128k-b`) out of a pool that held lane A
+and qwen:
+- **The gateway counted qwen resident after its runner had gone.** Ollama
+  dropped the runner on 11436 at about 22:16:50, and `api/ps` on 11434–11436
+  showed nothing loaded. Capacity kept publishing `available /
+  resident_reserved_with_headroom`, and qwen's lease had been rolled over at
+  22:16:14 into one that ran to 23:16. The resident path reads our bookkeeping
+  and the registry, never `ollama ps`. Only `ensure_running`, on the request
+  path, did, and no request came.
+- **An idle Ollama resident never gave way to a native lane short of memory.**
+  Ollama models load with an indefinite keep_alive, and the lease system
+  manages their memory. `release_idle_for_blocked_demand` retires idle native
+  workers only. Lane B's lease sat `queued` and capacity read
+  `registry_queued` for `-b`.
+
+Both now end the residency through the manager's own qualified unload,
+`unload(model, require_confirmed=True)`. That is the call the queue's
+`model_unload` control and the resource handoff already make: termination
+confirmed by a fresh `ollama ps`, then the exact lease released. The model is
+published `unavailable` first, so nothing is dispatched on it during the
+unload. The next refresh retires its residency and initial records through the
+existing ended-residency path.
+
+When it happens:
+- **A dead runner:** the resident path reads `ollama ps`. A list that lacks
+  the model ends its residency (`resident_runner_absent`). An error or an
+  unreadable answer is not absence, and the resident stays as before.
+- **A blocked native lane:** after each refresh, if a native model's demand
+  waits for capacity, an idle managed Ollama resident on the same resource is
+  unloaded (`yielding_to_blocked_native`).
+- **What protects a resident, in both cases:** a call in flight, an active
+  durable execution, a granted or uncertain owner (a held turn, which keeps
+  its lease and reloads on its next call), or a waiting dependency on its
+  model. For the native-lane case, so does queued demand of its own.
+
+An unload that isn't confirmed keeps the model and withdraws it (`*_unconfirmed`).
+Ollama-versus-Ollama is unchanged: fit, don't evict. Why the 300 s cooldown
+didn't unload qwen first is not established here. Tests:
+`ollama/test_inference_capacity_source.py` (3 new),
+`ollama/test_turn_hold.py` (4 new). The two that assert the yield fail without
+the change; the guard tests pin what must not yield. Task 1796.
+
 ## Unreleased — a second lane admits past a head waiting on the first
 
 The second inkling lane on Obelisk didn't run beside the first. Parallel

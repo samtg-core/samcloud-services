@@ -46,6 +46,17 @@ def _holders(registry,own_service):
     return active, ahead
 
 
+def _runner_absent(running, name):
+    """True only on a fresh Ollama inventory that lists its models and lacks this one.
+
+    An error or an unreadable answer is not absence (task 1796).
+    """
+    return (isinstance(running, list) and all(
+        isinstance(row, dict) and isinstance(row.get('name'), str)
+        and row['name'].removesuffix(':latest') != name.removesuffix(':latest')
+        for row in running))
+
+
 class ManagerCapacitySource:
     def __init__(self,runtime,binding,*,work_permitted=None):
         if work_permitted is not None and type(work_permitted) is not bool:
@@ -147,6 +158,74 @@ class ManagerCapacitySource:
         for model, lifecycle in residents:
             if blocked - {model}:
                 lifecycle.request_release('capacity_for_other_model')
+
+    def _idle_resident(self, resource, model, mm):
+        """No call holds this resident: nothing in flight, no durable owner or held
+        turn on its model, and no waiting dependency (compaction, vision) on it."""
+        if getattr(mm, 'in_flight', 0) > 0:
+            return False
+        queue = getattr(self.runtime, 'queue', None)
+        if queue is None:
+            return True
+        journal = queue.supervisor.journal
+        return not (journal.has_active_model(resource, model)
+                    or model in journal.held_models(resource)
+                    or model in journal.dependency_models(resource))
+
+    async def _unload_resident(self, resource, model, reason):
+        """Unload one idle Ollama resident through the manager's qualified unload.
+
+        The same call the queue's model_unload control and ResourceHandoff make:
+        backend termination confirmed by a fresh `ollama ps`, then the exact
+        lease released. The model is published unavailable first, so nothing is
+        dispatched on it while the unload runs. The next refresh retires its
+        residency and initial records through the ordinary ended-residency path.
+        """
+        manager = self.runtime.manager
+        lease = getattr(manager.models.get(model), 'lease_id', None)
+        self.publish(resource, 'unavailable', reason, model=model)
+        try:
+            result = await source_call(lambda: manager.unload(model, require_confirmed=True))
+        except Exception:
+            result = None
+        if not isinstance(result, dict) or result.get('status') != 'unloaded':
+            self.publish(resource, 'unknown', reason + '_unconfirmed', model=model)
+            log.warning('Ollama resident unload unconfirmed model=%s lease=%s reason=%s',
+                        model, lease, reason)
+            return False
+        log.info('Unloaded idle Ollama resident model=%s lease=%s reason=%s', model, lease, reason)
+        return True
+
+    async def release_idle_ollama_for_blocked_native(self, resource, epoch):
+        """Unload idle Ollama residents when a native lane of ours waits on capacity.
+
+        Ollama models load with an indefinite keep_alive and the lease system
+        manages their memory, so an idle one otherwise holds its reservation
+        until the cooldown or an operator unloads it. With two native lanes on
+        one pool that starved a lane (task 1796). A resident with work in
+        flight, a durable owner (a held turn), queued demand of its own or a
+        waiting dependency keeps its place.
+        """
+        queue = getattr(self.runtime, 'queue', None)
+        if queue is None or self.paused or epoch != self.epoch:
+            return
+        journal = queue.supervisor.journal
+        pending = set(journal.pending_models(resource))
+        blocked = {name for name in pending if self.native_lifecycle(name) is not None
+                   and self.last_model.get((resource, name), {}).get('state') == 'unavailable'
+                   and self.last_model[resource, name].get('reason') in CAPACITY_BLOCKED}
+        if not blocked:
+            return
+        from .manager import Backend
+        manager = self.runtime.manager
+        for model, mm in list(manager.models.items()):
+            if (self.runtime.settings.models.get(model) != resource
+                    or getattr(mm, 'backend', None) != Backend.OLLAMA or model in pending
+                    or not getattr(mm, 'managed', False) or not self._idle_resident(resource, model, mm)):
+                continue
+            await self._unload_resident(resource, model, 'yielding_to_blocked_native')
+            if self.paused or epoch != self.epoch:
+                return
 
     def native_lifecycle(self, model):
         from .omlx_client import QueuedWorker
@@ -649,6 +728,25 @@ class ManagerCapacitySource:
                             self.native_leases[resource, model] = staged_native
                     publish(verdict['state'],verdict['reason'])
                     continue
+                from .manager import Backend
+                if getattr(mm, 'backend', None) == Backend.OLLAMA:
+                    # Our bookkeeping and the registry alone kept a model
+                    # "resident" after Ollama dropped its runner on its own
+                    # keep_alive (task 1796). Only fresh absence with no call
+                    # holding the model ends that residency here; a held turn
+                    # keeps its lease, and its next call reloads.
+                    try:
+                        running = await source_call(manager.ollama.list_running)
+                    except Exception:
+                        running = None
+                    if self.paused or epoch != self.epoch:
+                        return
+                    if (_runner_absent(running, mm.name) and manager.models.get(model) is mm
+                            and self._idle_resident(resource, model, mm)):
+                        await self._unload_resident(resource, model, 'resident_runner_absent')
+                        if self.paused or epoch != self.epoch:
+                            return
+                        continue
                 rows = await source_call(lambda: manager.sc.list_leases(
                     resource_id=resource,service_id=self.binding.actor.store.service,status='active'))
                 if self.paused or epoch != self.epoch:
@@ -733,3 +831,7 @@ class ManagerCapacitySource:
                     self.release_idle_for_blocked_demand(resource)
                 except Exception:
                     log.warning('Idle native worker release check incomplete resource=%s', resource)
+                try:
+                    await self.release_idle_ollama_for_blocked_native(resource, epoch)
+                except Exception:
+                    log.warning('Idle Ollama resident release check incomplete resource=%s', resource)

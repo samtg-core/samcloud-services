@@ -329,6 +329,12 @@ class Arbiter:
             (resource, model),
         ).fetchone() is not None
 
+    def held_models(self, resource):
+        """Models with a granted or uncertain owner: a turn holds them between calls too."""
+        return [row['model'] for row in self.db.execute(
+            "SELECT DISTINCT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')",
+            (resource,))]
+
     def dependency_models(self, resource):
         """Models of queued dependency calls (compaction, vision) whose parent turn waits on them."""
         return [row['model'] for row in self.db.execute(
