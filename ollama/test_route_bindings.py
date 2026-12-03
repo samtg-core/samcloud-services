@@ -69,6 +69,7 @@ EXPECTED = {
     "/v1/chat/completions": ("chat_completions", "POST"),
     "/v1/completions": ("completions", "POST"),
     "/v1/audio/transcriptions": ("create_transcription", "POST"),
+    "/v1/embeddings": ("embeddings", "POST"),
 }
 
 
