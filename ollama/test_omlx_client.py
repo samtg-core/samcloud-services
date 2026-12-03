@@ -58,12 +58,14 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
 
         from ollama.inference_supervisor import BackendEnded
-        from ollama.omlx_client import ContextLengthRejected, PrefillMemoryRejected, QueuedWorker, WorkerBinding
+        from ollama.omlx_client import (ContextLengthRejected, ModelMemoryRejected, PrefillMemoryRejected,
+                                         QueuedWorker, WorkerBinding)
 
         message = 'oMLX prefill memory guard rejected this prompt: Prefill would require more memory'
         for response_status, error, exc in ((400, message, PrefillMemoryRejected),
                                             (400, 'Prompt is too long: 66205 tokens > 65536 maximum context length', ContextLengthRejected),
                                             (400, 'Unknown error', httpx.HTTPStatusError),
+                                            (507, "Model 'Inkling-2-Mini-oQ4e-mtp' (16.47GB) does not fit under the dynamic memory ceiling (12.47GB)", ModelMemoryRejected),
                                             (500, message, httpx.HTTPStatusError)):
             with self.subTest(response_status=response_status, error=error):
                 def handle(_):
@@ -89,6 +91,17 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
                                     transport=httpx.MockTransport(handle)):
                         self.fail('Rejected request opened a stream')
 
+        # Only oMLX's 507 is a known pre-scheduling refusal; another protocol's stays unknown.
+        def insufficient(_):
+            return httpx.Response(507, json={'detail': 'out of memory'})
+        for protocol, exc in (('omlx', ModelMemoryRejected), ('splash', httpx.HTTPStatusError),
+                              ('mlx-serve', httpx.HTTPStatusError)):
+            with self.subTest(protocol=protocol):
+                with self.assertRaises(exc):
+                    async with chat(15123, 'fixture', 'inkling', {}, protocol=protocol,
+                                    transport=httpx.MockTransport(insufficient)):
+                        self.fail('Rejected request opened a stream')
+
         binding = WorkerBinding(port=15123, api_key='fixture', model='inkling')
         lifecycle = SimpleNamespace(acquire=AsyncMock(return_value=binding), finish=AsyncMock())
         worker = QueuedWorker('inkling', object(), lifecycle)
@@ -97,6 +110,16 @@ class NativeTransportTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(BackendEnded) as raised:
                 await worker.execute(grant, {'operation': 'chat', 'body': {}})
         self.assertEqual(raised.exception.result['code'], 'prefill_memory_rejected')
+        lifecycle.finish.assert_awaited_once_with(grant, binding)
+
+        # A load refusal ends the call and retires the worker, as Wafer's
+        # 1 Dec 507 should have (task 1799), instead of leaving it uncertain.
+        lifecycle.finish.reset_mock()
+        with patch('ollama.omlx_client.capture_chat', side_effect=ModelMemoryRejected):
+            with self.assertRaises(BackendEnded) as raised:
+                await worker.execute(grant, {'operation': 'chat', 'body': {}})
+        self.assertEqual(raised.exception.result['code'], 'model_memory_rejected')
+        self.assertEqual(raised.exception.result['status'], 400)
         lifecycle.finish.assert_awaited_once_with(grant, binding)
         lifecycle.finish.reset_mock()
         with patch('ollama.omlx_client.capture_chat', side_effect=ContextLengthRejected):
