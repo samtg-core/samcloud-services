@@ -1,5 +1,29 @@
 # Changelog & Working Notes
 
+## Unreleased — compaction hands an unfinished request back as work in progress
+
+On 3 Dec hermes-samcloud's turn ran from 03:53 to 08:40 UTC without finishing
+anything. It compacted 63 times. After each compaction the newest message was
+its 03:53 wake brief, re-inserted bare by Hermes's
+`_ensure_compressed_has_user_turn`, and the summary prefix calls the newest
+message "the single source of truth for what to do right now". So it started
+over each time:
+- 93% of its file reads (1,664 of 1,796) were of files already read in an
+  earlier window;
+- `registry/main.py` was read in 57 of the 63 windows;
+- its task list did not move from 04:57 to 08:33.
+
+`samcloud-queue-context` now puts the request on the summary carrier, under
+Hermes's `[STILL IN PROGRESS …]` header and a note that the summary is the
+seat's own progress. The loop then finds the request present and adds no bare
+copy. A replay of the real 08:37 handoff from that session's store: stock gives
+`inserted` with the brief bare; with the change it gives `already_present`,
+with one copy of the brief, marked in progress.
+
+Test: `ollama/test_hermes_queue_context_continues.py`, 8 cases, run with the
+seat's Hermes (cont-hermes-samcloud). The main case fails without the change.
+Task 1808, under P0 1805.
+
 ## Unreleased — a call waiting behind another service's lease says whose
 
 When the registry is short and the model's lease waits in the resource queue,
