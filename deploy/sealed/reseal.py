@@ -25,7 +25,8 @@ source, points `POLICY['source']`/`POLICY['commit']` (gateway.py) and `SOURCE`
 files 0400.
 
 `--launcher` swaps the launcher itself, for example Slice's plain queued
-gateway in place of its EXO coordinator launcher. The template's `POLICY = {}`
+gateway in place of its EXO coordinator launcher. A `--config` the live
+composition lacks is added only when that template pins it. The template's `POLICY = {}`
 takes the live launcher's POLICY (source and commit repointed) and its PINS keys
 name the files it pins; every one must be in the new composition. It never touches the live composition, never starts anything and
 never reads a credential. Verify the result with the launcher's own
@@ -122,23 +123,25 @@ def main(argv=None):
         if not (args.src / required).is_file():
             raise SystemExit('reseal: %s has no %s' % (args.src, required))
 
-    replacements = {}
-    for item in args.config:
-        name, _, path = item.partition('=')
-        if not name or '/' in name or not path:
-            raise SystemExit('reseal: --config takes NAME=PATH with a bare file name')
-        if not (args.src / name).is_file():
-            raise SystemExit('reseal: %s is not a file of the live composition' % name)
-        json.loads(Path(path).read_text())  # every replaceable config is JSON
-        replacements[name] = Path(path)
-
-    template = None
+    template, wanted = None, {}
     if args.launcher is not None:
         template = args.launcher.read_text()
         literal(template, 'POLICY')
         _, wanted = literal(template, 'PINS')
         if not wanted:
             raise SystemExit('reseal: launcher template pins nothing')
+
+    replacements = {}
+    for item in args.config:
+        name, _, path = item.partition('=')
+        if not name or '/' in name or not path:
+            raise SystemExit('reseal: --config takes NAME=PATH with a bare file name')
+        # A config the live composition lacks is added only when the new
+        # launcher pins it (a new worker, say); anything else is a typo.
+        if not (args.src / name).is_file() and name not in wanted:
+            raise SystemExit('reseal: %s is not a file of the live composition' % name)
+        json.loads(Path(path).read_text())  # every replaceable config is JSON
+        replacements[name] = Path(path)
 
     rows = source_rows(args.source)
 

@@ -101,6 +101,32 @@ class ResealTest(unittest.TestCase):
             self.reseal('--launcher', str(template))
         self.assertIn('absent.json', str(raised.exception))
 
+    def test_a_new_config_is_added_only_when_the_launcher_pins_it(self):
+        worker = self.tmp / 'worker-b.json'
+        worker.write_text('{"model": "b", "port": 2}')
+        template = self.tmp / 'gateway.py'
+        template.write_text(TEMPLATE.replace("'source-files.json': {}", "'source-files.json': {}, 'worker-b.json': {}"))
+        dst = self.reseal('--config', 'worker-b.json=%s' % worker, '--launcher', str(template))
+        self.assertEqual(json.loads((dst / 'worker-b.json').read_text()), {'model': 'b', 'port': 2})
+        self.assertEqual(value((dst / 'gateway.py').read_text(), 'PINS')['worker-b.json'], digest(dst / 'worker-b.json'))
+        self.assertFalse(os.stat(dst / 'worker-b.json').st_mode & 0o222)
+        self.assertFalse((self.live / 'worker-b.json').exists())
+
+    def test_a_new_config_nothing_pins_is_refused(self):
+        worker = self.tmp / 'worker-b.json'
+        worker.write_text('{}')
+        for extra in ((), ('--launcher',)):
+            with self.subTest(launcher=bool(extra)):
+                args = ['--config', 'worker-b.json=%s' % worker]
+                if extra:
+                    template = self.tmp / 'gateway.py'
+                    template.write_text(TEMPLATE)
+                    args += ['--launcher', str(template)]
+                with self.assertRaises(SystemExit) as raised:
+                    self.reseal(*args)
+                self.assertIn('not a file of the live composition', str(raised.exception))
+                self.assertFalse((self.tmp / 'new').exists())
+
     def test_without_launcher_the_live_launcher_is_kept(self):
         dst = self.reseal()
         text = (dst / 'gateway.py').read_text()
