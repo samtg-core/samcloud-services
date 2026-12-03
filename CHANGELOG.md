@@ -1,5 +1,37 @@
 # Changelog & Working Notes
 
+## Unreleased — the queue journal survives a reader
+
+On 3 Dec a read-only `sqlite3` query held a read lock on Obelisk's queue
+journal from about 22:33 to 22:37 UTC. The journal was in rollback mode, where a
+COMMIT needs every reader gone. At 22:34:49 `append_event`'s COMMIT for
+hermes-obelisk's call `bc1a3f32` raised `database is locked` after the 10 s busy
+timeout. `transaction()` rolled the write back and the supervisor task died. The
+engine had finished the call at 22:33:56, but the journal kept it `running` with
+no worker. The resource handoff couldn't drain past it, and Obelisk dispatched
+nothing until an operator recovery at 23:24–23:27. Stats pushes logged the same
+error at 22:35:44 and 22:38:40. queue-watch, turn-hold-report, the health report
+and compute-watch read these journals, so any long reader could do it again.
+
+The queue journal (`Arbiter`) now opens in WAL, so readers never block the
+writer and the writer never blocks them:
+- `synchronous` stays FULL. Clients reattach to acknowledged grants, calls and
+  results after a crash, and WAL's usual NORMAL can lose the last commits on
+  power loss.
+- If the switch is refused (another connection mid-transaction at open), the
+  service logs it and runs in the old mode until the next open.
+- A COMMIT that meets a lock is retried, since the transaction stays open after
+  a busy COMMIT, for up to 60 s (`COMMIT_BUSY_CEILING_S`) before it rolls back
+  and raises. Any other error rolls back at once.
+
+Readers keep working: a `mode=ro` connection of the same OS user reads a WAL
+journal with the writer open or closed. `-wal` and `-shm` inherit the journal's
+0600, which already kept out readers running as another user. The exo receipt
+negative control, which shows that a raw close drops a rollback journal's POSIX
+lock, now pins rollback mode for that test. Under WAL the writer lock lives in
+`-shm` and survives the close. Tests: `ollama/test_journal_reader_lock.py`, 5
+new. Task 1803.
+
 ## Unreleased — a second lane admits past a head waiting on the first
 
 The second inkling lane on Obelisk didn't run beside the first. Parallel

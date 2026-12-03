@@ -12,12 +12,33 @@ Only the service execution supervisor calls finish/quarantine, never clients.
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import sqlite3
 import time
 import uuid
+
+
+
+# A writer that meets a reader's lock waits; it does not drop committed-to-be
+# work (#1803). On 3 Dec a read-only `sqlite3` query held a SHARED lock on the
+# rollback-journal queue for ~4 min; `append_event`'s COMMIT failed with
+# `database is locked` after the 10 s busy timeout, the transaction rolled back,
+# the supervisor task died, and the call stayed `running` with no worker.
+# WAL (below) removes reader/writer blocking; this bound covers a journal that
+# could not be switched to WAL, or a writer-writer collision.
+COMMIT_BUSY_CEILING_S = 60.0
+
+
+def _busy(error):
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (code & 0xff) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(error).lower()
+    return 'database is locked' in message or 'database is busy' in message
 
 
 class NotFound(Exception):
@@ -107,6 +128,25 @@ class Arbiter:
         self.db = sqlite3.connect(path, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        # WAL: readers (queue-watch, turn-hold-report, health reports, an
+        # operator's sqlite3) never block this writer, and it never blocks them.
+        # The mode is persistent in the file; switching needs a moment with no
+        # other connection mid-transaction, so a refusal is logged and retried
+        # on the next open rather than failing the service (#1803).
+        try:
+            mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if not _busy(error):
+                raise
+            mode = 'busy'
+        self.journal_mode = str(mode).lower()
+        if self.journal_mode != 'wal':
+            logging.getLogger(__name__).warning(
+                'Inference journal stays in %s mode; readers can delay commits until the next open',
+                self.journal_mode)
+        # FULL, not WAL's usual NORMAL: an acknowledged grant, call or terminal
+        # result is the durable record clients reattach to after a crash, and
+        # NORMAL may lose the last commits on power loss.
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS grants (
@@ -236,12 +276,33 @@ class Arbiter:
     def close(self):
         self.db.close()
 
+    def _commit(self, ceiling=None):
+        """COMMIT, waiting out a lock rather than discarding the work.
+
+        A COMMIT that fails with SQLITE_BUSY leaves the transaction open and may
+        be retried (sqlite.org/lang_transaction.html). Each attempt already waits
+        the connection's busy timeout; this loop retries until the ceiling, then
+        raises so the caller rolls back. Any other error raises at once.
+        """
+        deadline = time.monotonic() + (COMMIT_BUSY_CEILING_S if ceiling is None else ceiling)
+        delay = 0.05
+        while True:
+            try:
+                self.db.execute("COMMIT")
+                return
+            except sqlite3.OperationalError as error:
+                if not _busy(error) or time.monotonic() >= deadline:
+                    raise
+                logging.getLogger(__name__).warning('Inference journal commit waiting on a lock')
+                time.sleep(delay)
+                delay = min(delay * 2, 1.0)
+
     @contextmanager
     def transaction(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
-            self.db.execute("COMMIT")
+            self._commit()
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
