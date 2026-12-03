@@ -55,6 +55,12 @@ finally:c.close()
 
     async def test_same_process_raw_descriptor_is_the_negative_lock_loss_control(self):
         connection = sqlite3.connect(self.fixture.journal.path)
+        # The hazard this control reproduces is the rollback journal's: a raw
+        # close of the database file drops this process's POSIX locks on it.
+        # The queue journal runs in WAL since #1803, where the writer lock lives
+        # in the -shm file and survives that close, so pin the old mode here.
+        self.fixture.journal.close()  # leaving WAL needs the only connection
+        self.assertEqual('delete', connection.execute('PRAGMA journal_mode=DELETE').fetchone()[0])
         try:
             connection.execute('BEGIN IMMEDIATE')
             self.assertFalse(self.competing_writer())
