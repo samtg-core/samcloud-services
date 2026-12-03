@@ -146,6 +146,11 @@ def main(argv=None):
     rows = source_rows(args.source)
 
     shutil.copytree(args.src, args.dst, copy_function=shutil.copy2)
+    # The live directory is sealed read-only (0500) and copytree copies that
+    # mode; open it for the build so an added config can be created, and give
+    # it back the live mode once every file is sealed.
+    sealed_mode = stat.S_IMODE(args.dst.stat().st_mode)
+    os.chmod(args.dst, sealed_mode | 0o700)
     for entry in args.dst.iterdir():
         writable(entry)
     for name, path in replacements.items():
@@ -181,6 +186,7 @@ def main(argv=None):
 
     for entry in args.dst.iterdir():
         seal(entry)
+    os.chmod(args.dst, sealed_mode)
     print(json.dumps({'composition': str(args.dst), 'source': str(args.source), 'commit': args.commit,
                       'source_files': len(rows), 'replaced': sorted(replacements),
                       'launcher': str(args.launcher) if args.launcher else None,
