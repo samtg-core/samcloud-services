@@ -1,5 +1,25 @@
 # Changelog & Working Notes
 
+## Unreleased — crew-alerts: a loop, a stuck lane, a silent seat or memory drift posts on the plane
+
+On 3 Dec everything that hurt the Hermes crew was in the logs hours before
+anyone saw it. Every watcher lived in a session timer (task 1812).
+`deploy/crew-alerts/` runs from launchd on Slice and posts a comment that wakes
+the seat that owns the record. A loop, a stuck lane or memory drift goes on
+task 1803 (samclaude-admin); a silent seat goes on task 1804 (claude-producer).
+Each incident posts once, and nothing is ended, released or restarted.
+
+- A lane counts as stuck only when its holder has been idle 10+ min, is uncertain, or doesn't exist. A turn running tools between calls is working, and under Sam's rule that's never the fault.
+- `crew_alerts.py`: the four detectors, the once-per-incident state and posting
+  under the crew-alerts identity's own header file. `--dry-run`, and replays with
+  `--at`, `--memory-file` or `--binding`.
+- `probe.py`: a read-only seat probe. It reads compactions from `agent.log*`,
+  task-list movement from `state.db` and memory size and task state, and prints
+  counts, times and hashes.
+- `deploy/queue-watch.py`: its extract also returns each grant's oldest queued
+  call and the gateway's staged reservations with their live demand.
+- Tests: `deploy/crew-alerts/test_crew_alerts.py`, 15 cases with no network.
+
 ## Unreleased — compaction hands an unfinished request back as work in progress
 
 On 3 Dec hermes-samcloud's turn ran from 03:53 to 08:40 UTC without finishing
