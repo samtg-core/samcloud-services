@@ -148,6 +148,52 @@ class CapacityAdmission(unittest.TestCase):
             'gpu-0', permitted_pair=lambda _, active, candidate: (active, candidate) != ('b', 'c')))
         self.assertEqual('c', self.dispatch()['grant']['model'])
 
+    def test_second_model_borrows_past_a_head_waiting_on_the_running_model(self):
+        owner, ox = self.enqueue('a', 'owner')
+        self.assertEqual(ox, self.dispatch()['execution']['id'])
+        waiter, wx = self.enqueue('a', 'waiter')
+        lane_b, bx = self.enqueue('b', 'lane-b')
+        started = self.dispatch()
+        self.assertEqual(bx, started['execution']['id'])
+        self.assertEqual(1, self.journal.get(lane_b, 'seat')['parallel_slot'])
+        self.assertEqual('running', self.journal.execution(ox, 'seat')['state'])
+        self.assertEqual('queued', self.journal.execution(wx, 'seat')['state'])
+        self.assertEqual('queued', self.journal.get(waiter, 'seat')['state'])
+
+    def test_grants_on_one_model_never_overtake_each_other(self):
+        owner, ox = self.enqueue('a', 'owner')
+        self.dispatch()
+        _, first_a = self.enqueue('a', 'a-first')
+        b1, first_b = self.enqueue('b', 'b-first')
+        _, second_b = self.enqueue('b', 'b-second')
+        _, second_a = self.enqueue('a', 'a-second')
+        self.assertEqual(first_b, self.dispatch()['execution']['id'])
+        # b is running now, and a is running: neither queue may jump its own head.
+        self.assertIsNone(self.dispatch())
+        self.journal.finish(ox, {'ok': True})
+        self.journal.request_release(owner, 'seat')
+        self.assertEqual(first_a, self.dispatch()['execution']['id'])
+        self.assertEqual('queued', self.journal.execution(second_a, 'seat')['state'])
+        self.assertEqual('queued', self.journal.execution(second_b, 'seat')['state'])
+        self.journal.finish(first_b, {'ok': True})
+        self.journal.request_release(b1, 'seat')
+        self.assertEqual(second_b, self.dispatch()['execution']['id'])
+        self.assertEqual('queued', self.journal.execution(second_a, 'seat')['state'])
+
+    def test_capacity_check_still_refuses_a_candidate_past_a_busy_head(self):
+        self.enqueue('a', 'owner')
+        self.dispatch()
+        _, wx = self.enqueue('a', 'waiter')
+        _, bx = self.enqueue('b', 'lane-b')
+        _, cx = self.enqueue('c', 'after-b')
+        # b does not fit beside a. It is refused, and c behind it does not skip it.
+        self.assertIsNone(self.journal.dispatch_next(
+            'gpu-0', permitted_pair=lambda _, active, candidate: candidate != 'b'))
+        for eid in (wx, bx, cx):
+            self.assertEqual('queued', self.journal.execution(eid, 'seat')['state'])
+        self.assertIsNone(self.dispatch(False))
+        self.assertEqual(bx, self.dispatch()['execution']['id'])
+
 
 class ParallelWorkers(unittest.IsolatedAsyncioTestCase):
     async def test_one_wake_starts_both_workers_while_their_grants_remain_owned(self):

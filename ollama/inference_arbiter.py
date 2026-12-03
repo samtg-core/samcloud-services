@@ -271,13 +271,14 @@ class Arbiter:
         # Called inside a write transaction, including across journal connections.
         return self.db.execute('SELECT COALESCE(MAX(queue_order),0)+1 FROM grants').fetchone()[0]
 
-    def _ready_grant(self, resource, excluding='', permitted_model=None):
+    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=()):
         rows = self.db.execute("""SELECT g.* FROM grants g
             WHERE g.resource=? AND g.state='queued' AND g.id!=? AND EXISTS
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
         place = self._parked_place(resource, excluding)
         return next((row for row in rows if (place is None or row['queue_order'] <= place)
+                     and row['model'] not in skip_models
                      and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
 
     def _parked_cutoff(self, now=None):
@@ -721,8 +722,9 @@ class Arbiter:
                or owner['release_requested'] or owner['yield_requested'] for owner in owners):
             return None
         resource = owners[0]['resource']
-        head = self._ready_grant(resource)
+        active_models = {owner['model'] for owner in owners}
         if continuation is not None:
+            head = self._ready_grant(resource)
             if (head is not None or continuation['active_execution'] or continuation['release_requested']
                     or continuation['yield_requested'] or continuation['state'] != 'granted'):
                 return None
@@ -730,7 +732,13 @@ class Arbiter:
                                "AND phase!='closed'", (continuation['id'],)).fetchone():
                 return None
             head = continuation
-        active_models = {owner['model'] for owner in owners}
+        else:
+            # A grant waiting on a model that is already running cannot start
+            # until that model's owner hands off. It keeps its place for that
+            # model, and the first ready grant on another model may borrow
+            # capacity past it. Order holds within each model, and a candidate
+            # that fails the capacity check below is not skipped.
+            head = self._ready_grant(resource, skip_models=active_models)
         if head is None or head['model'] in active_models or head['release_requested']:
             return None
         models = active_models | {head['model']}
