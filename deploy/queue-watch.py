@@ -55,26 +55,11 @@ def extract(journal):
         """SELECT id, owner, resource, model, state, lifetime, handoff_reason, idle_since,
                   active_execution, release_requested, yield_requested, queue_order, updated
            FROM grants WHERE state IN ('granted', 'queued', 'uncertain')""")]
-    queued = {r[0]: (r[1], r[2]) for r in db.execute(
-        "SELECT grant_id, COUNT(*), MIN(created) FROM executions WHERE state='queued' GROUP BY grant_id")}
+    queued = {r[0]: r[1] for r in db.execute(
+        "SELECT grant_id, COUNT(*) FROM executions WHERE state='queued' GROUP BY grant_id")}
     for g in grants:
-        g['queued_calls'], g['oldest_queued'] = queued.get(g['id'], (0, None))
-    # The gateway's staged reservations, kept beside the journal: a reservation
-    # still held for a model nobody is calling holds its memory (3 Dec, qwen3.8).
-    reservations = []
-    staged = os.path.join(os.path.dirname(journal), 'initial-reservations.sqlite')
-    if os.path.exists(staged):
-        sdb = sqlite3.connect('file:%s?mode=ro' % staged, uri=True, timeout=60)
-        sdb.row_factory = sqlite3.Row
-        reservations = [dict(r) for r in sdb.execute(
-            "SELECT model, resource, memory_mb, ttl_seconds, state, lease_id, expires_at "
-            "FROM initial_reservations WHERE state IN ('queued', 'reserved')")]
-    demand = {r[0]: r[1] for r in db.execute(
-        "SELECT g.model, COUNT(*) FROM executions e JOIN grants g ON g.id = e.grant_id "
-        "WHERE e.state IN ('queued', 'running') GROUP BY g.model")}
-    for r in reservations:
-        r['live_calls'] = demand.get(r['model'], 0)
-    return {'now': time.time(), 'grants': grants, 'reservations': reservations}
+        g['queued_calls'] = queued.get(g['id'], 0)
+    return {'now': time.time(), 'grants': grants}
 
 
 def host_env(host):
