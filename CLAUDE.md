@@ -325,4 +325,6 @@ restarting.
 
 ## Current State
 
-See [CHANGELOG.md](CHANGELOG.md) for project history and working notes.
+See [CHANGELOG.md](CHANGELOG.md) for project history and working notes. A pull request
+records its change in its own file under [`changes/`](changes/README.md), not in
+`CHANGELOG.md`, so two open pull requests never conflict there.
