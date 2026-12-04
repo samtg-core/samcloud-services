@@ -11,7 +11,7 @@ import subprocess
 
 from .inference_arbiter import Conflict
 from .inference_events import source_call
-from .inference_reservation import needs_settlement
+from .inference_reservation import matches_claim, needs_settlement
 
 
 def cold_vision_absent():
@@ -103,6 +103,21 @@ class ResourceHandoff:
         return next((row for row in view['leases'] if row.get('status') == 'queued' and
                      row.get('service_id') != self.initial.service), None)
 
+    def _allocation(self, rows, model, lease_id):
+        matches = [row for row in rows if isinstance(row, dict) and row.get('id') == lease_id]
+        if len(matches) != 1:
+            raise Conflict('exact physical allocation unknown')
+        saved = self.initial.snapshot(model)
+        if saved and saved['lease_id'] == lease_id:
+            allocation = {key: saved[key] for key in ('model', 'lease_id', 'memory_mb', 'exclusive')}
+        else:
+            # Only shared grants have sizing/rollover successors. Exclusive
+            # ownership always has the original journaled ID and a null size.
+            allocation = dict(model=model, lease_id=lease_id, exclusive=0,
+                              memory_mb=matches[0].get('memory_mb'))
+        self._exact(rows, allocation)
+        return allocation
+
     def _exact(self, rows, allocation):
         matches = [row for row in rows if isinstance(row, dict) and
                    row.get('id') == allocation['lease_id']] if isinstance(rows, list) else []
@@ -111,10 +126,28 @@ class ResourceHandoff:
         row = matches[0]
         if (row.get('agent_id') != self.initial.owner or
                 row.get('service_id') != self.initial.service or
-                row.get('resource_id') != self.resource or row.get('exclusive') != 0 or
-                type(row.get('memory_mb')) is not int or row['memory_mb'] != allocation['memory_mb']):
+                row.get('resource_id') != self.resource or
+                not matches_claim({'exclusive': 0, **allocation}, row)):
             raise Conflict('physical allocation ownership differs')
         return row
+
+    def _natives(self):
+        from .omlx_client import QueuedWorker
+        providers = getattr(self.runtime.queue, 'providers', {})
+        return [provider.lifecycle for model, provider in providers.items()
+                if isinstance(provider, QueuedWorker)
+                and self.runtime.settings.models.get(model) == self.resource]
+
+    def _turn_hold(self):
+        source = getattr(self.runtime, 'capacity_source', None)
+        return source is not None and source.turn_hold(self.resource, for_service=True)
+
+    async def _retire_natives(self):
+        """Idle-resident native workers end through their own stop -> reconcile path."""
+        for lifecycle in self._natives():
+            await lifecycle.release_resident('resource_handoff')
+            if lifecycle.active or lifecycle.resident is not None:
+                raise Conflict('native worker still owns the resource')
 
     def _absent(self, model):
         from .manager import VLM_MODELS
@@ -155,29 +188,30 @@ class ResourceHandoff:
                     and getattr(mm,'vlm_process',None) is not None
                     and mm.vlm_process.poll() is not None
                     for model,mm in manager.models.items())
-                if foreign is None and manager.models and not own_debt and not ended_child:
+                natives = self._natives()
+                resident = manager.models or any(
+                    lifecycle.active or lifecycle.resident is not None for lifecycle in natives)
+                # A queued foreign lease waits for the turn holding this device
+                # to end; unsettled debt or a dead vision child cannot wait.
+                foreign_wins = foreign is not None and not self._turn_hold()
+                if not foreign_wins and resident and not own_debt and not ended_child:
                     return self._finish()
+                await self._retire_natives()
                 rows = await source_call(lambda:manager.sc.list_leases(
                     resource_id=self.resource, service_id=self.initial.service))
                 for model, mm in list(manager.models.items()):
                     if self.runtime.settings.models.get(model) != self.resource:
                         raise Conflict('unconfigured residency prevents handoff')
-                    candidates = [row for row in rows if isinstance(row, dict) and
-                                  row.get('id') == mm.lease_id] if isinstance(rows, list) else []
-                    if len(candidates) != 1 or type(candidates[0].get('memory_mb')) is not int:
-                        raise Conflict('resident allocation unknown')
-                    allocation = {'model':model,'lease_id':mm.lease_id,
-                                  'memory_mb':candidates[0]['memory_mb']}
-                    self._exact(rows, allocation)
-                    allocations.append(allocation)
+                    allocations.append(self._allocation(rows, model, mm.lease_id))
                 # An expired owner can outlive manager inventory or a restart.
                 # Recover ONLY exact pointers already in this service's journals,
                 # never a latest identity-wide lease or a similar byte count.
+                pending = set(self.runtime.queue.supervisor.journal.pending_models(self.resource))
                 for model in self.runtime.settings.models:
                     if model in manager.models:
                         continue
                     known_ids = set()
-                    intent = self.initial.snapshot(model)
+                    intent = await source_call(self.initial.snapshot,model)
                     if intent is not None and intent['state'] == 'unknown' and not intent['lease_id']:
                         raise Conflict('initial allocation identity is still unknown')
                     if intent is not None and intent['state'] != 'retired' and intent['lease_id']:
@@ -191,14 +225,20 @@ class ResourceHandoff:
                         if prior is not None and prior['state'] != 'retired':
                             known_ids.add(prior['lease_id'])
                     for lease_id in sorted(known_ids):
-                        found = [row for row in rows if isinstance(row, dict) and row.get('id') == lease_id]
-                        if len(found) != 1 or type(found[0].get('memory_mb')) is not int:
-                            raise Conflict('journaled physical allocation unknown')
-                        allocation = {'model':model,'lease_id':lease_id,'memory_mb':found[0]['memory_mb']}
-                        self._exact(rows, allocation)
+                        allocation = self._allocation(rows, model, lease_id)
+                        row = self._exact(rows, allocation)
+                        # An internal residency cleanup can promote a waiting
+                        # reservation while it is draining. Leave that demand
+                        # in the registry's original position.
+                        if (foreign is None and model in pending and intent is not None
+                                and intent['lease_id'] == lease_id
+                                and intent['state'] in ('queued', 'reserved')
+                                and row['status'] in ('queued', 'active')):
+                            continue
                         allocations.append(allocation)
                 # Save exact IDs BEFORE unloading can erase manager inventory.
                 self._save('unloading', contender=foreign['id'] if foreign else None, allocations=allocations)
+            await self._retire_natives()
             for allocation in allocations:
                 model = allocation['model']
                 mm = manager.models.get(model)
@@ -210,7 +250,7 @@ class ResourceHandoff:
                     raise Conflict('provider absence unconfirmed')
                 # Retire initial/sizing intents too, including their expired
                 # hold-policy charges. This operation reconfirms backend absence.
-                if self.initial.snapshot(model) is not None:
+                if await source_call(self.initial.snapshot,model) is not None:
                     await source_call(lambda:self.initial.reconcile_absent(
                         model, confirm_absent=self._absent))
                 rows = await source_call(lambda:manager.sc.list_leases(

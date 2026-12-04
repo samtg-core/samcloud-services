@@ -22,6 +22,7 @@ from .exo_groups.intents import GroupIntents
 from .exo_groups.plan import GroupPlan, HOST_RESOURCES
 from .exo_groups.prepare import canonical, digest
 from .exo_groups.private import PrivateEXO
+from .exo_groups.staging import HostFileGatewayUnavailable
 from .inference_supervisor import Supervisor
 
 
@@ -65,7 +66,8 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
             self.runtime, canonical(wire['request']).decode(),
             canonical(next(iter(self.state['instances'].values()))).decode())
         self.enabled = True
-        self.actor = SimpleNamespace(plan=self.plan, intents=self.intents,
+        self.actor = SimpleNamespace(plan=self.plan, intents=self.intents, authority=None,
+            report=SimpleNamespace(phase='unknown', reason='event_source_unconfirmed'),
             wake=lambda: None, wait=self.metadata_done, may_serve_requests=lambda: self.enabled)
         self.end_entered, self.end_release = asyncio.Event(), asyncio.Event()
         self.end_release.set()
@@ -106,7 +108,7 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
     async def transport(self, request):
         self.requests.append((request.method, request.url.path))
         self.assertEqual(request.headers['authorization'], 'Bearer ' + 'a' * 64)
-        if request.url.path == '/state':
+        if request.url.path == '/leased/state':
             state = copy.deepcopy(self.state)
             state['lastEventAppliedIdx'] = 100 + 10 * self.posts
             return httpx.Response(200, json=state)
@@ -136,6 +138,10 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
         if mode == 'error':
             self.mode = 'success'
             parts = [b'data: {"error":{"message":"private diagnostic"}}\n\n', b'data: [DONE]\n\n']
+        elif mode == 'context':
+            error = {'error': {'type': 'InternalServerError', 'code': 500,
+                               'message': 'request token budget exceeds the configured served context'}}
+            parts = [('data: ' + json.dumps(error) + '\n\n').encode(), b'data: [DONE]\n\n']
         elif mode == 'empty':
             parts = []
         elif mode == 'done_only':
@@ -204,6 +210,16 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posts, 2)
         self.assertNotIn('private diagnostic', json.dumps(self.journal.events(first['id'], 'caller')))
 
+    async def test_context_rejection_reaches_caller_after_exact_end(self):
+        self.mode = 'context'
+        call = self.enqueue()
+        row = await self.run_call(call)
+        self.assertEqual(row['state'], 'failed')
+        self.assertIsNotNone(self.bindings.snapshot(call['id'])['end'])
+        result = json.loads(row['result'])
+        self.assertEqual((result['status'], result['code']), (400, 'context_length_exceeded'))
+        self.assertEqual(self.posts, 1)
+
     async def test_ambiguous_streams_keep_claim_and_never_repost(self):
         for mode in ('empty', 'reset', 'done_only', 'no_done', 'wrong_model', 'wrong_command'):
             with self.subTest(mode=mode):
@@ -218,6 +234,34 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
                 # injection before retiring the uncertain fixture for next case.
                 self.journal.finish(call['id'], {'kind': 'error', 'status': 502}, failed=True)
 
+    async def test_one_missing_postflight_observation_preserves_original_result(self):
+        observations = 0
+
+        async def observe():
+            nonlocal observations
+            observations += 1
+            if observations == 2:
+                raise HostFileGatewayUnavailable()
+            return self.runtime
+
+        self.backend.verify_runtime = observe
+        call = self.enqueue()
+        row = await self.run_call(call)
+        self.assertEqual((row['state'], self.posts, observations), ('complete', 1, 3))
+        self.assertIsNotNone(self.bindings.snapshot(call['id'])['end'])
+
+    async def test_persistently_missing_postflight_observation_keeps_hold(self):
+        async def observe():
+            if self.posts:
+                raise HostFileGatewayUnavailable()
+            return self.runtime
+
+        self.backend.verify_runtime = observe
+        call = self.enqueue()
+        row = await self.run_call(call)
+        self.assertEqual((row['state'], self.posts), ('uncertain', 1))
+        self.assertIsNone(self.bindings.snapshot(call['id'])['end'])
+
     async def test_bad_or_stale_end_receipt_keeps_terminal_frames_hidden(self):
         for bad in ({'generation': True}, {'generation': 2}, {'runner_ids': []},
                     {'instance_id': 'foreign'}, {'end_event_idx': 0}):
@@ -229,6 +273,20 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.journal.events(call['id'], 'caller')['events']), 1)
                 self.assertIsNone(self.bindings.snapshot(call['id'])['end'])
                 self.journal.finish(call['id'], {'kind': 'error', 'status': 502}, failed=True)
+
+    async def test_host_file_gateway_failure_before_dispatch_preserves_original_call(self):
+        async def unavailable():
+            raise HostFileGatewayUnavailable()
+        self.backend.verify_runtime = unavailable
+        call = self.enqueue()
+        row = await self.run_call(call)
+        self.assertEqual(row['state'], 'queued')
+        self.assertFalse(self.requests)
+        self.assertIsNone(self.supervisor.pump(HOST_RESOURCES['slice']))
+        self.backend.verify_runtime = self.verify_runtime
+        self.journal.capacity_available(HOST_RESOURCES['slice'])
+        self.assertEqual((await self.run_call(call))['state'], 'complete')
+        self.assertEqual(self.posts, 1)
 
     async def test_event_cursor_loss_before_post_defers_without_a_new_submission(self):
         self.enabled = False
@@ -284,13 +342,49 @@ class PrivateBackendControls(unittest.IsolatedAsyncioTestCase):
                 if index == 0:
                     owner.enabled = False
 
+        self.actor.authority = SimpleNamespace(current=SimpleNamespace(
+            expected=[SimpleNamespace(member=self.plan.members[0])],
+            decisions=[SimpleNamespace(state='stop_required', reason='group binding changed')]))
         with patch.object(Parts, '__aiter__', interrupted):
             call = self.enqueue()
-            row = await self.run_call(call)
+            with self.assertLogs('ollama.exo_groups.backend', level='WARNING') as captured:
+                row = await self.run_call(call)
+        self.assertIn(repr((self.plan.members[0].rank, 'stop_required', 'group binding changed')),
+                      captured.output[0])
         self.assertEqual(row['state'], 'uncertain')
         self.assertIsNone(self.bindings.snapshot(call['id'])['end'])
         self.assertFalse(self.end_entered.is_set())
         self.assertEqual(self.posts, 1)
+
+    async def test_first_data_arriving_during_permission_loss_stays_uncertain(self):
+        async def first_data(parts):
+            self.enabled = False
+            yield b'data: first'
+
+        with patch.object(Parts, '__aiter__', first_data):
+            call = self.enqueue()
+            with self.assertLogs('ollama.exo_groups.backend', level='WARNING') as captured:
+                row = await self.run_call(call)
+        self.assertIn('execution=' + call['id'], captured.output[0])
+        self.assertIn('reason=event_source_unconfirmed saved_events=0 member_decisions=[]', captured.output[0])
+        self.assertEqual(row['state'], 'uncertain')
+        self.assertIsNone(self.bindings.snapshot(call['id'])['end'])
+
+    async def test_permission_lost_after_keepalive_closes_only_with_exact_end(self):
+        async def keepalive_then_interrupted(parts):
+            yield b': keep-alive\n\n'
+            self.enabled = False
+            yield b': keep-alive\n\n'
+
+        with patch.object(Parts, '__aiter__', keepalive_then_interrupted):
+            for bad, expected in ((None, 'failed'), ({'instance_id': 'foreign'}, 'uncertain')):
+                self.enabled = True
+                self.bad_proof = bad
+                call = self.enqueue(key=expected)
+                row = await self.run_call(call)
+                self.assertEqual(row['state'], expected)
+                self.assertEqual(self.bindings.snapshot(call['id'])['end'] is None, bad is not None)
+        self.assertEqual(self.posts, 2)
 
 
 if __name__ == '__main__':

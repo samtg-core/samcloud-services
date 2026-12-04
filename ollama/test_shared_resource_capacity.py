@@ -65,7 +65,7 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         occupying=[r for r in self.rows if r['status']=='active' or
             (r['status']=='expired' and r.get('expiry_reason')=='ttl_expired' and not r.get('settled_at'))]
         return {'id':'gpu','allocation_mode':'shared','expiry_policy':'hold',
-            'available_memory_mb':max(0,100-sum(r['memory_mb'] for r in occupying)),
+            'available_memory_mb':max(0,100-sum(r['memory_mb'] or 0 for r in occupying)),
             'leases':[dict(r) for r in self.rows if r['status'] in ('active','queued')],
             'queue':[{'lease_id':r['id'],'service_id':r.get('service_id'),'agent_id':r.get('agent_id'),
                       'memory_mb':r.get('memory_mb'),'exclusive':bool(r.get('exclusive'))}
@@ -74,10 +74,14 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
 
     def request(self, **body):
         self.requests.append(body)
-        status='active' if self.view('gpu')['available_memory_mb']>=body['memory_mb'] else 'queued'
+        exclusive = body.get('exclusive', False)
+        if exclusive:
+            status = 'queued' if any(r['status'] == 'active' for r in self.rows) else 'active'
+        else:
+            status='active' if self.view('gpu')['available_memory_mb']>=body['memory_mb'] else 'queued'
         row={'id':f'own-{len(self.requests)}','status':status,'agent_id':'owner',
-             'service_id':body['service_id'],'resource_id':body['resource_id'],'memory_mb':body['memory_mb'],
-             'exclusive':0,'max_total_s':body['ttl_seconds'],'expires_at':'2099-01-01T00:00:00Z'}
+             'service_id':body['service_id'],'resource_id':body['resource_id'],'memory_mb':body.get('memory_mb'),
+             'exclusive':int(exclusive),'max_total_s':body['ttl_seconds'],'expires_at':'2099-01-01T00:00:00Z'}
         self.rows.append(row)
         return dict(row,lease_id=row['id'],status_code=200)
 
@@ -107,6 +111,44 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
              'agent_id':'unity-owner','exclusive':0,'memory_mb':100,'expires_at':'2099-01-01T00:00:00Z'}
         self.rows.append(row)
         return row
+
+    async def test_exclusive_admission_uses_physical_fit_and_recognizes_only_its_own_grant(self):
+        import json
+        config = self.root/'queue.json'
+        config.write_text(json.dumps(dict(journal=str(self.root/'queue.sqlite'), models={'qwen':'gpu'},
+            reservation_mb={'qwen': 61440}, exclusive_models=['qwen'], cold_load_mb={'qwen': 28672}, shared_queue_enabled=True)))
+        settings = self.runtime.settings = QueueSettings.from_file(config)
+        self.initial.exclusive_models = frozenset(settings.exclusive_models)
+        self.initial.budgets = dict(settings.reservation_mb)
+        self.initial.cold_load_mb = dict(settings.cold_load_mb)
+        self.manager.ollama.memory_estimate_mb = lambda _: 20000
+        self.runtime.residency_actor.store.exclusive_budgets = dict(settings.reservation_mb)
+        self.demand()
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'physical_capacity')
+        self.assertEqual(self.requests, [])
+        self.physical['memory_available_mb'] = 40000
+        peer = self.unity()
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'registry_queued')
+        self.assertEqual(len(self.requests), 1)
+        self.assertTrue(self.requests[0]['exclusive'])
+        self.assertNotIn('memory_mb', self.requests[0])
+        peer['status'] = 'released'
+        self.rows[-1]['status'] = 'active'
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'cold_fit')
+        lease = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                     memory_mb=61440, ttl_seconds=LEASE_TTL)
+        self.manager.models['qwen'] = SimpleNamespace(name='qwen', lease_id=lease, memory_mb=40000)
+        self.running = [{'name':'qwen'}]
+        await self.source.refresh(self.physical)
+        self.assertTrue(self.source.permitted_model('gpu','qwen'))
+        peer['status'] = 'active'
+        await self.source.refresh(self.physical)
+        self.assertIsNone(self.source.permitted_model('gpu','qwen'))
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'exclusive_ownership_unconfirmed')
+        self.assertEqual(len(self.requests), 1)
 
     async def test_idle_configuration_does_not_lease_and_pending_demand_does(self):
         await self.source.refresh(self.physical)
@@ -205,6 +247,81 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests),3)
         self.assertNotEqual(self.initial.snapshot(vision)['lease_id'],old)
 
+    async def test_cold_load_keeps_claim_while_previous_residency_is_retired(self):
+        old = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                   memory_mb=100, ttl_seconds=LEASE_TTL)
+        store = self.runtime.residency_actor.store
+        store.register('qwen', resource='gpu', model='qwen', receipt=self.rows[0])
+        self.release(old)
+        store.retire('qwen', self.rows[0])
+        self.initial.reconcile_absent('qwen', confirm_absent=lambda _: True)
+
+        journal = self.runtime.queue.supervisor.journal
+        self.demand()
+        execution = journal.dispatch_next('gpu')['execution']['id']
+        current = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                       memory_mb=100, ttl_seconds=LEASE_TTL)
+        self.assertNotEqual(current, old)
+        self.assertEqual(self.running, [])  # the backend has not reported the model yet
+
+        for state in ('running', 'uncertain'):
+            if state == 'uncertain':
+                journal.uncertain(execution)
+            with self.subTest(state=state):
+                await self.source.refresh(self.physical)
+                self.assertEqual(self.initial.snapshot('qwen')['lease_id'], current)
+                self.assertEqual(self.initial.snapshot('qwen')['state'], 'handed_off')
+                self.assertEqual(self.rows[-1]['status'], 'active')
+                self.assertIsNone(self.runtime.shared_resource.task)
+                self.assertIsNone(self.source.permitted_model('gpu', 'qwen'))
+
+    async def test_cooled_vision_retires_pre_rollover_initial_without_draining_text(self):
+        from .manager import VLM_MODELS
+        vision=next(iter(VLM_MODELS.values()))['default']
+        self.runtime.settings=QueueSettings(self.root/'queue.sqlite',
+            {'qwen':'gpu',vision:'gpu'},reservation_mb={'qwen':100},shared_queue_enabled=True)
+        self.initial.models[vision]='gpu'
+        self.source.binding.models[vision]='gpu'
+        old=self.initial.reserve(vision,resource='gpu',service_id='model-service',
+                                 memory_mb=100,ttl_seconds=LEASE_TTL)
+        store=self.runtime.residency_actor.store
+        store.register(vision,resource='gpu',model=vision,receipt=self.rows[0])
+        self.release(old)
+        store.retire(vision,self.rows[0])  # prior refresh already retired coverage
+        # The initial reservation retains its original ID after renewal rolls
+        # residency onto a successor; ordinary cooldown ends the successor.
+        successor=dict(self.rows[0], id='vision-renewal-successor', status='active')
+        self.rows.append(successor)
+        store.register(vision,resource='gpu',model=vision,receipt=successor)
+        self.release(successor['id'])
+        store.retire(vision,successor)
+        self.assertNotEqual(store.snapshot(vision)['lease_id'],old)
+        text=self.initial.reserve('qwen',resource='gpu',service_id='model-service',
+                                  memory_mb=100,ttl_seconds=LEASE_TTL)
+        self.manager.models['qwen']=SimpleNamespace(name='qwen',lease_id=text,memory_mb=100,in_flight=0)
+        self.running=[{'name':'qwen'}]
+        journal=self.runtime.queue.supervisor.journal
+        grant=journal.submit('creative','next-vision','gpu',vision)
+        journal.enqueue(grant['id'],'creative','call',{'messages':[]})
+        with patch('ollama.manager.VLM_MODELS',{'vision':{'default':vision,'memory_mb':100}}):
+            with patch('ollama.inference_shared_resource.cold_vision_absent',return_value=False):
+                await self.source.refresh(self.physical)
+            self.assertEqual(self.initial.snapshot(vision)['state'],'handed_off')
+            self.assertEqual(len(self.requests),2)
+            self.rows[0]['agent_id']='another-owner'
+            with patch('ollama.inference_shared_resource.cold_vision_absent',return_value=True):
+                await self.source.refresh(self.physical)
+            self.assertEqual(self.initial.snapshot(vision)['state'],'handed_off')
+            self.assertEqual(len(self.requests),2)
+            self.rows[0]['agent_id']='owner'
+            with patch('ollama.inference_shared_resource.cold_vision_absent',return_value=True):
+                await self.source.refresh(self.physical)
+        self.assertIsNone(self.runtime.shared_resource.task)
+        self.assertIn('qwen',self.manager.models)
+        self.assertEqual(self.initial.snapshot(vision)['state'],'queued')
+        self.assertEqual(len(self.requests),3)
+        self.assertNotEqual(self.initial.snapshot(vision)['lease_id'],old)
+
     async def test_busy_pool_stages_once_then_consumes_same_promoted_row_after_fresh_fit(self):
         unity=self.unity()
         self.demand()
@@ -237,6 +354,63 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
     def wait_reason(self, execution):
         return self.runtime.queue.supervisor.journal.execution(execution['id'],'requester')['wait_reason']
 
+    async def ended_queued_reservation_is_retired_and_restaged(self, end):
+        """A saved queued lease that ended outside the gateway must not wedge demand.
+
+        Slice 2026-12-01 (ticket 1192): three queued reservations were granted,
+        ran out their TTL into the hold policy and were released by an admin.
+        Their models still had queued calls, so every refresh re-observed the
+        dead lease, raised Conflict and published observation_unconfirmed.
+        """
+        call=self.queued_call()
+        self.unity()
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'queued')
+        saved=self.initial.snapshot('qwen')['lease_id']
+        self.rows[:]=[r for r in self.rows if r['id']!='unity']
+        row=next(r for r in self.rows if r['id']==saved)
+        end(row)
+        await self.source.refresh(self.physical)
+        handoff=self.runtime.shared_resource
+        self.assertIsNotNone(handoff.task)
+        await handoff.task
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'retired')
+        self.assertNotEqual(row['status'],'active')
+        self.assertFalse(row['status']=='expired' and not row.get('settled_at')
+                         and row.get('expiry_reason')=='ttl_expired' and row.get('released') is None)
+        await self.source.refresh(self.physical)
+        self.assertEqual(len(self.requests),2)  # one fresh place in line, never the dead id
+        self.assertNotEqual(self.initial.snapshot('qwen')['lease_id'],saved)
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertIsNone(self.wait_reason(call))
+        return row
+
+    async def test_admin_released_queued_reservation_is_retired_and_restaged(self):
+        def release(row):
+            row['status']='released'
+        await self.ended_queued_reservation_is_retired_and_restaged(release)
+
+    async def test_settled_expired_queued_reservation_is_retired_and_restaged(self):
+        def settled(row):
+            row.update(status='expired',expiry_reason='ttl_expired',settled_at='2026-12-01T13:06:50Z')
+        row=await self.ended_queued_reservation_is_retired_and_restaged(settled)
+        self.assertEqual(row['status'],'expired')  # already settled; nothing to release
+
+    async def test_expired_unsettled_queued_reservation_is_settled_and_restaged(self):
+        def expire(row):
+            row.update(status='expired',expiry_reason='ttl_expired',settled_at=None,memory_mb=row['memory_mb'])
+        row=await self.ended_queued_reservation_is_retired_and_restaged(expire)
+        self.assertEqual(row['status'],'released')  # settled through the exact saved id
+
+    async def test_registry_size_refusal_is_distinct_from_waiting_in_line(self):
+        self.queued_call()
+        refusal = {'status_code': 409, 'detail': {'code': 'exceeds_capacity'}}
+        with patch.object(self.initial.client, 'request_lease', return_value=refusal):
+            await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'reservation_exceeds_capacity')
+        self.assertIsNone(self.initial.snapshot('qwen')['lease_id'])
+        self.assertFalse(self.runtime.capacity.permitted('gpu'))
+
     async def test_host_misfit_takes_no_lease_and_names_the_wait(self):
         call=self.queued_call()
         self.physical['memory_available_mb']=50  # registry has room, host does not
@@ -264,7 +438,11 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         unity['status']='released'
         self.rows[-1]['status']='active'
         self.physical['memory_available_mb']=50
-        await self.source.refresh(self.physical)
+        with self.assertLogs(ManagerCapacitySource.__module__, level='INFO') as receipt:
+            await self.source.refresh(self.physical)
+        self.assertEqual(len(receipt.output), 1)
+        self.assertIn(f"lease={self.rows[-1]['id']} resource=gpu model=qwen", receipt.output[0])
+        self.assertIn('reason=physical_capacity required_mb=100', receipt.output[0])
         self.assertEqual(self.rows[-1]['status'],'released')
         self.assertEqual(self.initial.snapshot('qwen')['state'],'retired')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))

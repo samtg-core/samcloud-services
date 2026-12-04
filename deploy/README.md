@@ -1,5 +1,9 @@
 # Deploying the gateway
 
+**Slice, Obelisk and Wafer run sealed compositions, not a deploy clone:** use
+`deploy/sealed/deploy-host.sh` ([deploy/sealed/README.md](sealed/README.md)).
+The rest of this page covers the hosts deployed by `rollout.sh`.
+
 **The service does not run from your working checkout.** It runs from a deploy
 clone that only `deploy/rollout.sh` touches, left on a detached HEAD at an
 explicit commit.

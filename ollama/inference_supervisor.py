@@ -72,6 +72,7 @@ class Supervisor:
         self.execute = execute
         self.permitted = permitted
         self.permitted_model = None
+        self.permitted_pair = None
         self.on_finished = on_finished
         self.workers = {}
         self.preparations = set()
@@ -119,7 +120,8 @@ class Supervisor:
                 self._demand_failures.remove(resource)
         if not self.permitted(resource):
             return None
-        item = self.journal.dispatch_next(resource,permitted_model=self.permitted_model)
+        item = self.journal.dispatch_next(resource, permitted_model=self.permitted_model,
+                                          permitted_pair=self.permitted_pair)
         if item is None:
             deadline = self.journal.next_handoff_at(resource)
             if deadline is not None and deadline > time.time():
@@ -135,6 +137,8 @@ class Supervisor:
             if self.workers.get(execution_id) is done:
                 self.workers.pop(execution_id, None)
         task.add_done_callback(finished)
+        if self.permitted_pair and self.journal.stint_policy and self.journal.stint_policy.parallel_enabled:
+            asyncio.get_running_loop().call_soon(self.pump, resource)
         return execution_id
 
     def _wake(self, resource):
@@ -206,6 +210,13 @@ class Supervisor:
         grant = self.journal.yield_by_key(owner, grant_key, expected_call_key)
         self.pump(grant['resource'])
         return self.journal.get(grant['id'], owner)
+
+    def yield_by_keys(self, owner, grant_keys):
+        """Owner process ended: hand off its stints, then let the next run."""
+        results = self.journal.yield_by_keys(owner, grant_keys)
+        for resource in dict.fromkeys(r['resource'] for r in results if 'resource' in r):
+            self.pump(resource)
+        return results
 
     async def observe(self, execution_id, owner, interval=0.05):
         """Wait for a saved state. Cancelling an observer does not cancel work.

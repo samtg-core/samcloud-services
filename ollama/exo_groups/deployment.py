@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from ipaddress import IPv4Address, IPv4Network
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -24,7 +25,7 @@ from .member import ExpectedMember, check_projection
 from .plan import GroupPlan, HOST_RESOURCES
 from .prepare import canonical, digest
 from .rank_lifecycle import RankLifecycle, RankSpec
-from .rank_process import Listener, RunBinding
+from .rank_process import Listener, RunBinding, ObservationUnknown, listener_closed
 from .rank_runtime import HostRankRuntime, RuntimeObservation, launch_sha256
 from .staging import HostFiles, StagingVerifier, model_file_policy
 from .staging_files import collect_host
@@ -220,10 +221,17 @@ class HostDeployment:
         return observed
 
     async def observe(self, compiled):
-        observed = await self.observe_files(compiled)
-        if await self.verify_transport(compiled.spec, compiled.environment) is not True:
-            raise ValueError('live exact transport enforcement unconfirmed')
-        return observed
+        phase = 'file_observation'
+        try:
+            observed = await self.observe_files(compiled)
+            phase = 'transport'
+            if await self.verify_transport(compiled.spec, compiled.environment) is not True:
+                raise ValueError('live exact transport enforcement unconfirmed')
+            return observed
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "EXO host staging observation failed rank=%s phase=%s", self.files.rank, phase)
+            raise
 
     def host_reader(self, runtime):
         if (runtime.manager.initial_reservations.owner == self.plan.owner_id
@@ -259,6 +267,11 @@ class HostDeployment:
                     < datetime.fromisoformat(binding.expires_at)
                     <= datetime.fromisoformat(lease['expires_at'])):
                 raise ValueError('launch expiry is outside the observed lease envelope')
+            # Still in the replayable read-only prefix. The host checks again
+            # when recording the attempt, since a successful bind is transient.
+            for listener in compiled.spec.listeners:
+                if not listener_closed(listener):
+                    raise ObservationUnknown(f'EXO {listener.transport} port {listener.port} is occupied')
         finally:
             await reader.close()
 
