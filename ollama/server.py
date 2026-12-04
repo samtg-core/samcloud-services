@@ -1559,6 +1559,42 @@ def _openai_messages_to_ollama(messages: list[dict]) -> list[dict]:
     return converted
 
 
+LOAD_REFUSALS = (CapacityDeferred, capacity.DeviceInUse, capacity.InsufficientCapacity)
+
+
+def _load_refusal(e, queue_owned: bool):
+    """The one answer every auto-load branch gives to a refusal before load.
+
+    All three exceptions are raised before any provider work for this request:
+    the reservation was refused (409 or initial reservation), the model does
+    not fit, or the device is in work mode. Under the queue that is a capacity
+    wait (the same execution waits for fresh capacity), never `None`. `None`
+    becomes "resolution requires backend reconciliation", which marks the call
+    uncertain and fences the resource until an operator recovers it (Obelisk,
+    4 Dec: a VLM auto-load refused for capacity fenced gpu-0 for 34 minutes).
+    Outside the queue it stays the HTTP 503 each branch already answered.
+    """
+    if isinstance(e, CapacityDeferred):
+        if queue_owned:
+            raise e
+        # Durable-manager mode must not make an accidental legacy
+        # resolver bypass admission or collapse a known refusal to None.
+        raise HTTPException(503, 'Memory reservation is waiting for capacity') from None
+    if isinstance(e, capacity.DeviceInUse):
+        if queue_owned:
+            # The manager's work-mode gate runs before pull/lease/load.
+            # Preserve this affirmative no-start verdict, not HTTP prose.
+            raise CapacityDeferred('work_mode') from None
+        raise _device_in_use_503(e)
+    if queue_owned:
+        # A fit refusal precedes provider mutation. A transport/load error
+        # is NOT safe to retry this way, so it is not in LOAD_REFUSALS.
+        raise CapacityDeferred('capacity_unavailable') from None
+    # Not a missing model — a capacity answer. Surface it, with the
+    # list of what does fit, instead of collapsing to "not pulled".
+    raise _capacity_503(e)
+
+
 async def _resolve_model(model_name: str, *, queue_owned: bool = False):
     """Find a managed model, or auto-load it. Never returns None for known models.
 
@@ -1660,6 +1696,9 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
         log.info(f"Auto-loading VLM (requested: {model_name})")
         try:
             return await local_call(mgr.load_vlm_model, model_name)
+        except LOAD_REFUSALS as e:
+            log.warning(f"VLM auto-load refused for {model_name}: {e}")
+            _load_refusal(e, queue_owned)
         except Exception as e:
             log.error(f"VLM auto-load failed for {model_name}: {e}")
             return None
@@ -1673,26 +1712,8 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
             try:
                 mm = await local_call(mgr.load_ollama_model, ollama_name)
                 return mm
-            except CapacityDeferred:
-                if queue_owned:
-                    raise
-                # Durable-manager mode must not make an accidental legacy
-                # resolver bypass admission or collapse a known refusal to None.
-                raise HTTPException(503, 'Memory reservation is waiting for capacity') from None
-            except capacity.DeviceInUse as e:
-                if queue_owned:
-                    # The manager's work-mode gate runs before pull/lease/load.
-                    # Preserve this affirmative no-start verdict, not HTTP prose.
-                    raise CapacityDeferred('work_mode') from None
-                raise _device_in_use_503(e)
-            except capacity.InsufficientCapacity as e:
-                if queue_owned:
-                    # The Ollama fit refusal precedes provider mutation. A
-                    # transport/load error below is NOT safe to retry this way.
-                    raise CapacityDeferred('capacity_unavailable') from None
-                # Not a missing model — a capacity answer. Surface it, with the
-                # list of what does fit, instead of collapsing to "not pulled".
-                raise _capacity_503(e)
+            except LOAD_REFUSALS as e:
+                _load_refusal(e, queue_owned)
             except Exception as e:
                 log.error(f"Auto-load failed for {ollama_name}: {e}")
                 return None
@@ -1704,12 +1725,8 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
             try:
                 mm = await local_call(mgr.load_llama_model, m["file"])
                 return mm
-            except capacity.DeviceInUse as e:
-                raise _device_in_use_503(e)
-            except capacity.InsufficientCapacity as e:
-                # Not a missing model — a capacity answer. Surface it, with the
-                # list of what does fit, instead of collapsing to "not pulled".
-                raise _capacity_503(e)
+            except LOAD_REFUSALS as e:
+                _load_refusal(e, queue_owned)
             except Exception as e:
                 log.error(f"Auto-load failed for {m['name']}: {e}")
                 return None
