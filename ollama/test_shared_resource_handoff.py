@@ -123,7 +123,7 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         self.client.release_lease.assert_not_called()
         self.manager.unload.assert_not_called()
 
-    async def test_handoff_logs_release_of_promoted_reservation_before_dispatch(self):
+    def _staged(self):
         self.manager.initial_reservations = InitialReservations(
             self.root/'staged.sqlite', self.client, registry_owner='owner',
             service_id='model-service', models={'qwen':'gpu'},
@@ -134,15 +134,41 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(initial.snapshot('qwen')['state'], 'reserved')
         self.models.clear()
         self.running = []
+        return initial
+
+    async def test_foreign_waiter_keeps_promoted_reservation_in_place(self):
+        # First come, first served for every consumer: a reservation promoted
+        # for waiting demand keeps its place; the later foreign lease waits.
+        initial = self._staged()
         grant = self.journal.submit('owner', 'waiting', 'gpu', 'qwen')
         execution = self.journal.enqueue(grant['id'], 'owner', 'input', {'messages':[]})
+        self.actor = ResourceHandoff(self.runtime)
+        self.assertEqual((await self.actor.begin())['phase'], 'idle')
+        self.client.release_lease.assert_not_called()
+        self.manager.unload.assert_not_called()
+        self.assertEqual(initial.snapshot('qwen')['state'], 'reserved')
+        self.assertEqual(self.row['status'], 'active')
+        self.assertEqual(self.journal.execution(execution['id'], 'owner')['state'], 'queued')
+
+    async def test_foreign_waiter_keeps_queued_demand_in_place(self):
+        initial = self._staged()
+        self.row['status'] = 'queued'
+        grant = self.journal.submit('owner', 'waiting', 'gpu', 'qwen')
+        self.journal.enqueue(grant['id'], 'owner', 'input', {'messages':[]})
+        self.actor = ResourceHandoff(self.runtime)
+        self.assertEqual((await self.actor.begin())['phase'], 'idle')
+        self.client.release_lease.assert_not_called()
+        self.assertEqual(self.row['status'], 'queued')
+        self.assertEqual(initial.snapshot('qwen')['lease_id'], 'owned')
+
+    async def test_handoff_logs_release_of_promoted_reservation_without_demand(self):
+        self._staged()
         self.actor = ResourceHandoff(self.runtime)
         with self.assertLogs('ollama.inference_reservation', level='INFO') as logs:
             self.assertEqual((await self.actor.begin())['phase'], 'idle')
         self.assertIn('lease=owned resource=gpu model=qwen intent_state=reserved', logs.output[0])
         self.client.release_lease.assert_called_once_with('owned')
         self.manager.unload.assert_not_called()
-        self.assertEqual(self.journal.execution(execution['id'], 'owner')['state'], 'queued')
 
     async def test_internal_hold_cleanup_preserves_waiting_reservation(self):
         waiting = dict(self.row, id='waiting', status='queued')

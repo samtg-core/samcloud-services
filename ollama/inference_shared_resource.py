@@ -227,10 +227,12 @@ class ResourceHandoff:
                     for lease_id in sorted(known_ids):
                         allocation = self._allocation(rows, model, lease_id)
                         row = self._exact(rows, allocation)
-                        # An internal residency cleanup can promote a waiting
-                        # reservation while it is draining. Leave that demand
-                        # in the registry's original position.
-                        if (foreign is None and model in pending and intent is not None
+                        # A cleanup can promote a waiting reservation while it
+                        # is draining. Leave that demand in the registry's
+                        # original position, also when another service waits:
+                        # the queue is first come, first served for every
+                        # consumer, so a later foreign lease waits behind it.
+                        if (model in pending and intent is not None
                                 and intent['lease_id'] == lease_id
                                 and intent['state'] in ('queued', 'reserved')
                                 and row['status'] in ('queued', 'active')):
