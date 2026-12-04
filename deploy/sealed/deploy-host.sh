@@ -86,6 +86,12 @@ fi
 inspect=$(remote "cd /tmp && $python -I -B $new_dir/gateway.py --inspect 2>/dev/null")
 grep -q "\"commit\": \"$commit\"" <<<"$inspect" || { echo "deploy: --inspect failed for $new_dir" >&2; echo "$inspect" | tail -3 >&2; exit 6; }
 echo "deploy: $new_dir sealed and inspected ($(grep -oE '"source_files_verified": [0-9]+' <<<"$inspect"))"
+# --inspect does not run the queue's own startup checks; a config it accepted
+# crash-looped Obelisk on 4 Dec (ticket 1242). Run them before anything switches.
+ship "$here/preflight-startup.py" "$work/preflight-startup.py"
+preflight=$(remote "cd /tmp && $python -I -B $work/preflight-startup.py $new_src $new_dir 2>&1 | tail -1")
+grep -q '^preflight-startup ok' <<<"$preflight" || { echo "deploy: startup preflight failed: $preflight" >&2; exit 7; }
+echo "deploy: $preflight"
 
 [[ $mode == --restart ]] || { echo "deploy: staged only; rerun with --restart to switch"; exit 0; }
 
