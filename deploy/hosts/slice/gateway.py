@@ -156,7 +156,7 @@ def main():
     routes['inkling-2-mini:26b-a5b'] = 'http://127.0.0.1:11435'
     routes['qwen4:35b-a3b-q4_K_M'] = 'http://127.0.0.1:11438'  # Qwen 4 side-by-side Ollama 0.40.21 (ticket 1242)
     os.environ['OLLAMA_MODEL_BACKENDS'] = json.dumps(routes)
-    os.environ['OLLAMA_NUM_CTX_MODELS'] = ','.join(filter(None, (os.environ.get('OLLAMA_NUM_CTX_MODELS'), 'inkling-2-mini:26b-a5b=65536,qwen4:35b-a3b-q4_K_M=131072')))
+    os.environ['OLLAMA_NUM_CTX_MODELS'] = ','.join(filter(None, (os.environ.get('OLLAMA_NUM_CTX_MODELS'), 'inkling-2-mini:26b-a5b=65536,qwen4:35b-a3b-q4_K_M=163840')))
     startup, description = verify_files()
     if inspect_only:
         print(json.dumps({'description': description, 'commit': POLICY['commit'],
