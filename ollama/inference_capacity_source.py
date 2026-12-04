@@ -695,7 +695,11 @@ class ManagerCapacitySource:
                     publish('available','resident_existing_policy')
                     continue
                 device_budget = coverage['memory_mb']
-                if getattr(getattr(settings, 'stint_policy', None), 'capacity_parallel', False):
+                # An exclusive holder was proved the only active lease above;
+                # its budget is the exclusive coverage, not a sum of shared
+                # claims (it has none, so the sum would be zero).
+                if (model not in settings.exclusive_models and
+                        getattr(getattr(settings, 'stint_policy', None), 'capacity_parallel', False)):
                     # Device use is aggregate. Compare it with the service's
                     # current claims on this pool, while sizing each model
                     # against its own receipt below.

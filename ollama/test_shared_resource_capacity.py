@@ -151,6 +151,43 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'exclusive_ownership_unconfirmed')
         self.assertEqual(len(self.requests), 1)
 
+    async def test_resident_exclusive_model_stays_permitted_with_capacity_parallel(self):
+        # Ticket 1242: with capacity_parallel, the aggregate budget summed only
+        # shared claims, so a resident exclusive holder read as a zero budget
+        # and its own next call never dispatched until the idle unload.
+        import json
+        config = self.root/'queue.json'
+        config.write_text(json.dumps(dict(journal=str(self.root/'queue.sqlite'), models={'qwen':'gpu'},
+            reservation_mb={'qwen': 61440}, exclusive_models=['qwen'], cold_load_mb={'qwen': 28672},
+            shared_queue_enabled=True, stint_policy={'capacity_parallel': True})))
+        settings = self.runtime.settings = QueueSettings.from_file(config)
+        self.initial.exclusive_models = frozenset(settings.exclusive_models)
+        self.initial.budgets = dict(settings.reservation_mb)
+        self.initial.cold_load_mb = dict(settings.cold_load_mb)
+        self.manager.ollama.memory_estimate_mb = lambda _: 20000
+        self.runtime.residency_actor.store.exclusive_budgets = dict(settings.reservation_mb)
+        self.physical['memory_available_mb'] = 40000
+        self.demand()
+        await self.source.refresh(self.physical)
+        self.rows[-1]['status'] = 'active'
+        lease = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                     memory_mb=61440, ttl_seconds=LEASE_TTL)
+        self.manager.models['qwen'] = SimpleNamespace(name='qwen', lease_id=lease, memory_mb=40000)
+        self.running = [{'name':'qwen'}]
+        self.physical['memory_device_inuse_mb'] = 40000
+        await self.source.refresh(self.physical)
+        self.assertTrue(self.source.permitted_model('gpu','qwen'))
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        # Real excess over the exclusive budget still withdraws, and a second
+        # active lease still fails closed.
+        self.physical['memory_device_inuse_mb'] = 70000
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'device_usage_exceeds_reservation')
+        self.physical['memory_device_inuse_mb'] = 40000
+        self.unity()
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'exclusive_ownership_unconfirmed')
+
     async def test_idle_configuration_does_not_lease_and_pending_demand_does(self):
         await self.source.refresh(self.physical)
         self.assertEqual(self.requests, [])
