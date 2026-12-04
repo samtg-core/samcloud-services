@@ -149,8 +149,8 @@ def main():
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != POLICY['uid']
                 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError('owned private service credential file required')
-    os.environ['OLLAMA_MODEL_BACKENDS'] = '{"inkling-2-mini:26b-a5b": "http://127.0.0.1:11435", "qwen3.8:27b-mlx": "http://127.0.0.1:11436", "qwen4:35b-a3b-bf16": "http://127.0.0.1:11438", "qwen4:35b-a3b-q8_0": "http://127.0.0.1:11438"}'
-    os.environ['OLLAMA_NUM_CTX_MODELS'] = ','.join(filter(None, (os.environ.get('OLLAMA_NUM_CTX_MODELS'), 'inkling-2-mini:26b-a5b=65536,qwen3.8:27b-mlx=262144,qwen4:35b-a3b-bf16=524288,qwen4:35b-a3b-q8_0=1048576')))
+    os.environ['OLLAMA_MODEL_BACKENDS'] = '{"inkling-2-mini:26b-a5b": "http://127.0.0.1:11435", "qwen3.8:27b-mlx": "http://127.0.0.1:11436"}'
+    os.environ['OLLAMA_NUM_CTX_MODELS'] = ','.join(filter(None, (os.environ.get('OLLAMA_NUM_CTX_MODELS'), 'inkling-2-mini:26b-a5b=65536,qwen3.8:27b-mlx=262144')))
     startup, description = verify_files()
     if inspect_only:
         print(json.dumps({'description': description, 'commit': POLICY['commit'],
