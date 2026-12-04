@@ -9,6 +9,7 @@ can be used as an arbiter; this module alone is not a deployed queue.
 Owners passed here must come from verified authentication, not request bodies.
 Only the service execution supervisor calls finish/quarantine, never clients.
 """
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -89,6 +90,20 @@ class StintPolicy:
     fairness_seconds: float | None = None
     parallel_models: tuple[str, ...] = ()
     capacity_parallel: bool = False
+    # Head-of-line bound (ticket 1242). A queued call that capacity keeps out
+    # (another model is resident) may be passed by other models' turns for at
+    # most this long. After it, no other model's turn starts past it and an
+    # incumbent that started after it began waiting hands off at its next call
+    # boundary, so the resident goes idle and the existing idle-eviction path
+    # makes room. Ranked by `priority`: a lower-priority head never holds back
+    # higher-priority work. None (the default) keeps the old skip-past rule.
+    head_wait_seconds: float | None = None
+    priority: tuple[tuple[str, str], ...] = ()
+
+    PRIORITY_RANK = {'low': 0, 'normal': 1, 'high': 2}
+
+    def rank(self, model):
+        return self.PRIORITY_RANK[dict(self.priority).get(model, 'normal')]
 
     @property
     def parallel_enabled(self):
@@ -103,7 +118,15 @@ class StintPolicy:
                  or names[0] == names[1])):
             raise ValueError('parallel scheduling requires two distinct model names')
         object.__setattr__(self, 'parallel_models', tuple(names))
-        for value in (self.idle_grace_seconds, self.fairness_seconds):
+        priority = self.priority.items() if isinstance(self.priority, Mapping) else self.priority
+        try:
+            priority = tuple(sorted((str(m), str(v)) for m, v in priority))
+        except (TypeError, ValueError):
+            raise ValueError('stint priority must map model names to low, normal or high') from None
+        if any(not m.strip() or v not in self.PRIORITY_RANK for m, v in priority):
+            raise ValueError('stint priority must map model names to low, normal or high')
+        object.__setattr__(self, 'priority', priority)
+        for value in (self.idle_grace_seconds, self.fairness_seconds, self.head_wait_seconds):
             if value is None:
                 continue
             if (isinstance(value, bool) or not isinstance(value, (int, float)) or
@@ -341,6 +364,35 @@ class Arbiter:
         return next((row for row in rows if (place is None or row['queue_order'] <= place)
                      and row['model'] not in skip_models
                      and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
+
+    def _aged_head(self, resource, now):
+        """The call that has waited past the head-of-line bound, if any.
+
+        The oldest-placed grant with a queued call among the highest waiting
+        priority. Returned only once that call has waited head_wait_seconds;
+        the caller then refuses to start another model's turn past it.
+        """
+        policy = self.stint_policy
+        if policy is None or policy.head_wait_seconds is None:
+            return None
+        rows = self.db.execute("""SELECT g.*, (SELECT MIN(e.created) FROM executions e
+                WHERE e.grant_id=g.id AND e.state='queued') AS waiting_since
+            FROM grants g WHERE g.resource=? AND g.state='queued' AND EXISTS
+            (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+            ORDER BY g.queue_order""", (resource,)).fetchall()
+        if not rows:
+            return None
+        top = max(policy.rank(row['model']) for row in rows)
+        head = next(row for row in rows if policy.rank(row['model']) == top)
+        if now - head['waiting_since'] < policy.head_wait_seconds:
+            return None
+        return head
+
+    def _passes_aged_head(self, candidate, aged):
+        """Whether starting `candidate` would pass a head that has waited too long."""
+        return (aged is not None and candidate is not None and candidate['id'] != aged['id']
+                and candidate['model'] != aged['model']
+                and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
 
     def _parked_cutoff(self, now=None):
         grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
@@ -800,6 +852,9 @@ class Arbiter:
             # capacity past it. Order holds within each model, and a candidate
             # that fails the capacity check below is not skipped.
             head = self._ready_grant(resource, skip_models=active_models)
+            aged = self._aged_head(resource, time.time())
+            if aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged):
+                return None
         if head is None or head['model'] in active_models or head['release_requested']:
             return None
         models = active_models | {head['model']}
@@ -887,6 +942,14 @@ class Arbiter:
                             and policy.fairness_seconds is not None and grant['stint_started'] is not None
                             and now - grant['stint_started'] >= policy.fairness_seconds):
                         reason = 'fair_share'
+                aged = self._aged_head(resource, now)
+                if (reason is None and self._passes_aged_head(grant, aged)
+                        and (grant['stint_started'] is None or grant['stint_started'] >= aged['waiting_since'])
+                        and not self.db.execute("SELECT 1 FROM dependency_continuations "
+                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()):
+                    # Its turn began after the head started waiting: it has had
+                    # the device ahead of that call already. Hand off between calls.
+                    reason = 'head_wait'
                 if reason is not None:
                     self._handoff(grant, reason, now)
                     grant = None
@@ -896,6 +959,10 @@ class Arbiter:
                     return None
             if grant is None:
                 grant = self._ready_grant(resource,permitted_model=permitted_model)
+                if self._passes_aged_head(grant, self._aged_head(resource, now)):
+                    # Leave the device idle so the resident can be evicted for
+                    # the head, instead of letting another turn pass it again.
+                    return None
             if grant is None:
                 return None
             return self._start_queued_call(grant, slot, now)
