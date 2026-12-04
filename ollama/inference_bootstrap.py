@@ -42,6 +42,10 @@ class QueueSettings:
     locked_memory_models: tuple[str, ...] = ()
     exclusive_models: tuple[str, ...] = ()
     cold_load_mb: Mapping[str, int] = field(default_factory=dict)
+    # Registry queue priority per model ('low' | 'normal' | 'high'). The registry
+    # grants waiters by priority, then arrival, so a 'low' whole-device model
+    # waits behind every normal request instead of holding the line (ticket 1242).
+    lease_priority: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def shared_queue(self):
@@ -77,6 +81,7 @@ class QueueSettings:
                 'journal', 'models', 'reservation_mb', 'stint_policy',
                 'shared_queue_wait_s', 'shared_queue_enabled', 'binding_required',
                 'locked_memory_models', 'exclusive_models', 'cold_load_mb',
+                'lease_priority',
             }
             if (not isinstance(document, dict) or not {'journal','models'} <= set(document)
                     or set(document) - fields):
@@ -106,7 +111,8 @@ class QueueSettings:
                        binding_required=binding_required,
                        locked_memory_models=document.get('locked_memory_models', ()),
                        exclusive_models=exclusive_models,
-                       cold_load_mb=document.get('cold_load_mb', {}))
+                       cold_load_mb=document.get('cold_load_mb', {}),
+                       lease_priority=document.get('lease_priority', {}))
         except (OSError, UnicodeError, TypeError, ValueError):
             # Do not quote a malformed file's contents into operational logs.
             raise ValueError('Invalid queue startup configuration') from None
@@ -142,6 +148,11 @@ class QueueSettings:
                     for m, v in self.cold_load_mb.items())):
             raise ValueError('cold load estimate must fit its exclusive model budget')
         object.__setattr__(self, 'cold_load_mb', MappingProxyType(dict(self.cold_load_mb)))
+        if (not isinstance(self.lease_priority, Mapping) or
+                any(m not in models or v not in ('low', 'normal', 'high')
+                    for m, v in self.lease_priority.items())):
+            raise ValueError('lease priority must name configured models as low, normal or high')
+        object.__setattr__(self, 'lease_priority', MappingProxyType(dict(self.lease_priority)))
         object.__setattr__(self, 'exclusive_models', exclusive)
         if pair and (not self.shared_queue_enabled or not set(pair) <= set(reservations)
                      or not set(pair) <= set(models) or models[pair[0]] != models[pair[1]]):
@@ -440,7 +451,8 @@ class QueueRuntime:
                 manager.sc, registry_owner=registry_owner,
                 service_id=service.config.SC_SERVICE_ID, models=settings.models,
                 budgets=settings.reservation_mb, wait_s=settings.shared_queue_wait_s,
-                wait=settings.shared_queue, exclusive_models=settings.exclusive_models, cold_load_mb=settings.cold_load_mb)
+                wait=settings.shared_queue, exclusive_models=settings.exclusive_models, cold_load_mb=settings.cold_load_mb,
+                lease_priority=settings.lease_priority)
         capacity = CapacityEvents(set(settings.models.values()))
         queue = GatewayQueue(settings.journal, service, settings.models,
                              capacity.permitted, stint_policy=settings.stint_policy,

@@ -65,7 +65,8 @@ class InitialReservations:
     replacement for the gateway's resource admission or working-set fit gate.
     """
     def __init__(self, path, client, *, registry_owner, service_id, models, budgets=None,
-                 wait_s=None, wait=False, clock=time.time, exclusive_models=(), cold_load_mb=None):
+                 wait_s=None, wait=False, clock=time.time, exclusive_models=(), cold_load_mb=None,
+                 lease_priority=None):
         self.path, self.client = Path(path), client
         self.owner, self.service = required(registry_owner), required(service_id)
         self.models = {required(model):required(resource) for model, resource in models.items()}
@@ -77,6 +78,10 @@ class InitialReservations:
         if any(m not in self.exclusive_models or type(v) is not int or not 0 < v <= self.budgets[m]
                for m, v in self.cold_load_mb.items()):
             raise ValueError('invalid exclusive cold load estimate')
+        self.lease_priority = dict(lease_priority or {})
+        if any(m not in self.models or v not in ('low', 'normal', 'high')
+               for m, v in self.lease_priority.items()):
+            raise ValueError('invalid lease priority')
         if wait_s is not None and (type(wait_s) is not int or wait_s < 0):
             raise ValueError('explicit non-negative registry queue wait required')
         if type(wait) is not bool:
@@ -329,9 +334,11 @@ class InitialReservations:
                 queue_options = ({'wait_s':self.wait_s} if self.wait_s is not None
                                  else {'wait':True} if self.wait else {})
                 dimensions = {'exclusive': True} if exclusive else {'memory_mb': memory_mb}
+                priority = ({'priority': self.lease_priority[model]}
+                            if model in self.lease_priority else {})
                 receipt = self.client.request_lease(resource_id=resource,
                     service_id=service_id, ttl_seconds=ttl_seconds, **dimensions,
-                    **queue_options)
+                    **queue_options, **priority)
             except Exception:
                 raise Conflict('initial reservation reply unknown; do not repeat allocation') from None
             if not isinstance(receipt, dict):

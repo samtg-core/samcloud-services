@@ -62,6 +62,7 @@ class SamcloudClient:
         max_total_s: Optional[int] = None,
         wait_s: Optional[int] = None,
         wait: bool = False,
+        priority: Optional[str] = None,
     ) -> dict:
         """Request a lease. Returns `{"status_code": int, ...body}`.
 
@@ -108,6 +109,12 @@ class SamcloudClient:
             payload["memory_mb"] = memory_mb
         if exclusive:
             payload["exclusive"] = True
+        if priority is not None:
+            # Registry queue order is priority, then arrival. Omitted means
+            # the registry's own default ('normal').
+            if priority not in ('low', 'normal', 'high'):
+                raise ValueError('priority must be low, normal or high')
+            payload["priority"] = priority
 
         r = self._http.post(f"/resources/{resource_id}/leases", json=payload)
         if r.status_code not in (200, 201, 202, 409):

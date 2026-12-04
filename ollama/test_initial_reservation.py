@@ -52,6 +52,22 @@ class InitialReservation(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(saved['intent'])
 
+    def test_configured_lease_priority_reaches_the_registry_request(self):
+        # Ticket 1242: a whole-device model queued at normal priority held the
+        # registry line ahead of the crew's lanes. 'low' waits behind them.
+        store = self.open(lease_priority={'qwen': 'low'})
+        self.assertEqual(self.reserve(store), 'exact')
+        self.assertEqual(self.client.request_lease.call_args.kwargs['priority'], 'low')
+
+    def test_unconfigured_model_sends_no_priority(self):
+        self.assertEqual(self.reserve(), 'exact')
+        self.assertNotIn('priority', self.client.request_lease.call_args.kwargs)
+
+    def test_lease_priority_must_name_a_model_and_a_known_level(self):
+        for bad in ({'other': 'low'}, {'qwen': 'critical'}, {'qwen': 'background'}):
+            with self.assertRaises(ValueError):
+                self.open(lease_priority=bad)
+
     def test_cold_fit_preserves_exclusive_budget_and_larger_weight_estimate(self):
         store = self.open(budgets={'qwen': 61440}, exclusive_models=['qwen'],
                           cold_load_mb={'qwen': 28672})
