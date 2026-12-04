@@ -141,6 +141,21 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 QueueSettings.from_file(path)
 
+    def test_file_loader_reads_lease_priority_and_refuses_unknown_models_or_levels(self):
+        # Ticket 1242: per-model registry queue priority, from the deployed file.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'settings.json'
+            base = {'journal':str(Path(folder)/'queue.sqlite'),'models':{'m':'gpu','n':'gpu'},
+                    'reservation_mb':{'m':100,'n':100}}
+            path.write_text(json.dumps(base|{'lease_priority':{'m':'low'}}))
+            self.assertEqual(dict(QueueSettings.from_file(path).lease_priority), {'m':'low'})
+            path.write_text(json.dumps(base))
+            self.assertEqual(dict(QueueSettings.from_file(path).lease_priority), {})
+            for bad in ({'x':'low'}, {'m':'critical'}, {'m':1}, ['m']):
+                path.write_text(json.dumps(base|{'lease_priority':bad}))
+                with self.assertRaises(ValueError):
+                    QueueSettings.from_file(path)
+
     def test_file_loader_refuses_extra_fields_partial_budgets_and_invalid_numbers(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'settings.json'
