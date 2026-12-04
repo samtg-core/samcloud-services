@@ -97,14 +97,48 @@ class HeadWait(unittest.TestCase):
         self.assertEqual(self.a.execution(follow['id'], 'creative')['state'], 'queued')
         self.assertFalse(self.a.turn_held('gpu'))
 
-    def test_a_turn_already_running_when_the_head_arrived_keeps_its_affinity(self):
+    def test_a_turn_already_running_when_the_head_arrived_still_hands_off_between_calls(self):
         self.arbiter(head_wait_seconds=600)
         grant, first = self.call('creative', B, 'c1')
         self.dispatch()
         self.a.finish(first['id'], {'answer': 'tool round'})
         self.now += 5
-        self.call('obelisk', A, 'a1')
-        self.now += 700
+        _, waiting = self.call('obelisk', A, 'a1')
+        self.now += 300  # inside the bound: the turn keeps its affinity
+        follow = self.a.enqueue(grant['id'], 'creative', 'c2', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.a.finish(follow['id'], {'answer': 'tool round'})
+        self.now += 400  # lane A has now waited 700 s
+        self.a.enqueue(grant['id'], 'creative', 'c3', {'operation': 'chat'})
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(self.a.get(grant['id'], 'creative')['handoff_reason'], 'head_wait')
+        self.resident = A
+        self.assertEqual(self.dispatch()['execution']['id'], waiting['id'])
+
+    def test_a_long_turn_yields_to_a_same_model_waiter_past_the_bound(self):
+        # Obelisk 4 Dec: creative's 90-minute turn kept producer (same lane) waiting 87 min.
+        self.arbiter(head_wait_seconds=600)
+        grant, first = self.call('creative', B, 'c1')
+        self.dispatch()
+        _, other = self.call('producer', B, 'p1')
+        for i in range(2, 30):
+            self.a.finish(first['id'], {'answer': 'tool round'})
+            self.now += 60
+            first = self.a.enqueue(grant['id'], 'creative', f'c{i}', {'operation': 'chat'})
+            item = self.dispatch()
+            if item['execution']['id'] == other['id']:
+                break
+        self.assertEqual(item['execution']['id'], other['id'])
+        self.assertLessEqual(self.now - 1000, 600 + 60)
+        self.assertEqual(self.a.get(grant['id'], 'creative')['handoff_reason'], 'head_wait')
+
+    def test_a_normal_turn_ignores_a_waiting_low_priority_call(self):
+        self.arbiter(head_wait_seconds=600, priority={LOW: 'low'})
+        grant, first = self.call('creative', B, 'c1')
+        self.dispatch()
+        self.call('ladder', LOW, 'q1')
+        self.a.finish(first['id'], {'answer': 'tool round'})
+        self.now += 5000
         follow = self.a.enqueue(grant['id'], 'creative', 'c2', {'operation': 'chat'})
         self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
 

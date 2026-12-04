@@ -388,6 +388,17 @@ class Arbiter:
             return None
         return head
 
+    def _aged_waiter(self, resource, incumbent, now):
+        """Whether any other grant's call has waited past the bound at >= the incumbent's priority."""
+        policy = self.stint_policy
+        if policy is None or policy.head_wait_seconds is None:
+            return False
+        rows = self.db.execute("""SELECT g.model FROM grants g WHERE g.resource=? AND g.state='queued'
+            AND g.id!=? AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id
+            AND e.state='queued' AND e.created<=?)""",
+            (resource, incumbent['id'], now - policy.head_wait_seconds)).fetchall()
+        return any(policy.rank(row['model']) >= policy.rank(incumbent['model']) for row in rows)
+
     def _passes_aged_head(self, candidate, aged):
         """Whether starting `candidate` would pass a head that has waited too long."""
         return (aged is not None and candidate is not None and candidate['id'] != aged['id']
@@ -942,13 +953,15 @@ class Arbiter:
                             and policy.fairness_seconds is not None and grant['stint_started'] is not None
                             and now - grant['stint_started'] >= policy.fairness_seconds):
                         reason = 'fair_share'
-                aged = self._aged_head(resource, now)
-                if (reason is None and self._passes_aged_head(grant, aged)
-                        and (grant['stint_started'] is None or grant['stint_started'] >= aged['waiting_since'])
+                if (reason is None and self._aged_waiter(resource, grant, now)
                         and not self.db.execute("SELECT 1 FROM dependency_continuations "
                             "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()):
-                    # Its turn began after the head started waiting: it has had
-                    # the device ahead of that call already. Hand off between calls.
+                    # Another call at equal or higher priority has waited past
+                    # the bound while this turn kept the device: hand off
+                    # between calls, whatever model either is on. A turn that
+                    # never yields must not hold the device for ever (Obelisk,
+                    # 4 Dec: one 90-minute lane-B turn kept a same-model owner
+                    # waiting 87 min and lane A 37 min).
                     reason = 'head_wait'
                 if reason is not None:
                     self._handoff(grant, reason, now)
