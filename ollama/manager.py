@@ -33,10 +33,11 @@ from typing import Optional
 
 from . import capacity
 from . import config
-from .ollama_client import OllamaClient, estimate_memory_mb
+from .ollama_client import OllamaClient, OllamaLoadExited, estimate_memory_mb
 from .exo_client import ExoClient, ExoUnavailable
 from .llama_client import LlamaServerClient, LlamaInstance
 from .whisper_client import WhisperClient
+from .embed_client import EmbedClient
 from .samcloud import SamcloudClient
 
 log = logging.getLogger("model-manager")
@@ -58,6 +59,11 @@ class Backend(str, Enum):
     # serves ONE route (/v1/audio/transcriptions) and cannot answer a chat, so
     # it is deliberately unreachable from the chat resolver.
     WHISPER = "mlx-whisper"
+    # Embedding. Owned like whisper — a child process on its own port, started
+    # on demand and killed on cooldown. It serves ONE route
+    # (/v1/embeddings) and cannot answer a chat, so it is deliberately
+    # unreachable from the chat resolver.
+    EMBED = "siglip"
     # The pool. Unlike the four above, the gateway does not own the process
     # and does not place the model — it holds an exclusive lease around a
     # generation and proxies. See exo_client.py.
@@ -82,6 +88,7 @@ BACKEND_SERVES = {
     Backend.LLAMA: ("chat",),
     Backend.VLM: ("chat", "vision"),
     Backend.WHISPER: ("transcription",),
+    Backend.EMBED: ("embedding",),
     Backend.EXO: ("chat",),
 }
 
@@ -131,6 +138,30 @@ WHISPER_STARTUP_TIMEOUT = config.WHISPER_STARTUP_TIMEOUT
 # The script the child runs. Resolved from this file so the gateway hands the
 # child an absolute path and neither process depends on a working directory.
 WHISPER_SCRIPT = str(Path(__file__).resolve().parent / "whisper_server.py")
+
+EMBED_HOST = config.EMBED_HOST
+EMBED_PORT = config.EMBED_PORT
+EMBED_PYTHON = config.EMBED_PYTHON
+EMBED_STARTUP_TIMEOUT = config.EMBED_STARTUP_TIMEOUT
+EMBED_SCRIPT = str(Path(__file__).resolve().parent / "embed_server.py")
+# Measured, not guessed — see queue.json. The SigLIP encoder is one model and
+# one port, so unlike the whisper catalogue it has no per-model table; there is
+# one revision on this box and one reservation.
+#
+#   google/siglip-so400m-patch14-384   peak RSS ~3.69 GB on slice (M1 Pro, 64GB),
+#   measured on the child process after load + warmup + one image + one text
+#   (3,689,536 KB); weights 3.27 GiB + first-run overhead.
+#
+# 4096MB is a ceiling with headroom, not a claim about the peak.
+EMBED_MODELS = {
+    "siglip-so400m-patch14-384": {
+        "repo": "google/siglip-so400m-patch14-384",
+        "memory_mb": 4096,
+    },
+}
+EMBED_DEFAULT = "siglip-so400m-patch14-384"
+EMBED_MAX_BATCH = config.EMBED_MAX_BATCH
+EMBED_REVISION = config.EMBED_REVISION
 
 # What /v1/audio/transcriptions will serve, keyed by the id a caller names.
 #
@@ -285,6 +316,25 @@ def match_whisper_model(model_name: str):
     return key, info["repo"], info["memory_mb"]
 
 
+def match_embed_model(model_name: str):
+    """Map a requested name to an embedding model. Returns (id, repo, memory_mb).
+
+    Same exact-match rule as match_whisper_model, for the same reason: a caller
+    POSTing `model: "qwen2.5-vl"` to the embedding route has made a mistake
+    worth a 400, and a substring match would route by coincidence.
+
+    An empty or absent name resolves to the default, the same way the audio
+    route treats its required-but-unknowable `model` field.
+    """
+    key = (model_name or "").strip().lower()
+    if not key:
+        key = EMBED_DEFAULT
+    info = EMBED_MODELS.get(key)
+    if info is None:
+        return None
+    return key, info["repo"], info["memory_mb"]
+
+
 def match_gguf_model(model_name: str, available: list[dict]):
     """Map a requested short name to a known local GGUF file.
 
@@ -299,6 +349,16 @@ def match_gguf_model(model_name: str, available: list[dict]):
         if lower in name or name in lower:
             return m
     return None
+
+
+class EmbedBusy(Exception):
+    """An embed swap was asked for while an embed is running.
+
+    Same reason TranscriberBusy exists: deriving from Exception rather than
+    RuntimeError keeps the `except RuntimeError` around the load path from
+    turning "it is busy, retry" into "the child could not start".
+    """
+    pass
 
 
 class TranscriberBusy(Exception):
@@ -361,6 +421,7 @@ class ManagedModel:
     llama_instance: Optional[LlamaInstance] = field(default=None, repr=False)
     vlm_process: Optional[subprocess.Popen] = field(default=None, repr=False)
     whisper_process: Optional[subprocess.Popen] = field(default=None, repr=False)
+    embed_process: Optional[subprocess.Popen] = field(default=None, repr=False)
 
 
 @dataclass
@@ -377,6 +438,7 @@ class ModelManager:
     llama: LlamaServerClient = field(default_factory=LlamaServerClient)
     exo: ExoClient = field(default_factory=ExoClient)
     whisper: WhisperClient = field(default_factory=WhisperClient)
+    embed: EmbedClient = field(default_factory=EmbedClient)
     models: dict[str, ManagedModel] = field(default_factory=dict)
     # Pool leases currently held by this process, so shutdown can give back
     # what a killed request did not. A set rather than a single slot: the
@@ -543,6 +605,7 @@ class ModelManager:
         # whisper child is owned the same way and reaped for the same reason.
         self._kill_stray_vlm()
         self._kill_stray_whisper()
+        self._kill_stray_embed()
 
         return adopted
 
@@ -890,6 +953,12 @@ class ModelManager:
                 if model_id not in resident_names and hf_model_installed(info["repo"]):
                     candidates.setdefault(
                         model_id, (Backend.WHISPER.value, info["memory_mb"]))
+        if config.EMBED_ENABLED:
+            for model_id, info in EMBED_MODELS.items():
+                if (model_id not in resident_names
+                        and Path(config.EMBED_MODEL_DIR).expanduser().is_dir()):
+                    candidates.setdefault(
+                        model_id, (Backend.EMBED.value, info["memory_mb"]))
         try:
             for m in self.llama.available_models():
                 name = m.get("name", "")
@@ -1272,7 +1341,7 @@ class ModelManager:
         need_mb = self.ollama.memory_estimate_mb(model_name)
         initial = getattr(self, 'initial_reservations', None)
         if self.durable_inference and initial is not None:
-            need_mb = initial.required_memory(model_name, need_mb)
+            need_mb = initial.load_requirement(model_name, need_mb)
         avail_mb = capacity.collect().get("memory_available_mb", 0)
 
         if not capacity.fits(need_mb, avail_mb):
@@ -1307,7 +1376,7 @@ class ModelManager:
         # have run against a name-guess for a model we had not pulled yet.
         memory_mb = self.ollama.memory_estimate_mb(model_name)
         if self.durable_inference and initial is not None:
-            memory_mb = initial.required_memory(model_name, memory_mb)
+            memory_mb = initial.load_requirement(model_name, memory_mb)
             if memory_mb > need_mb:
                 # A pull may replace an unknown-name estimate. Recheck before
                 # reserving/loading; the configured budget is never a ceiling
@@ -1321,8 +1390,14 @@ class ModelManager:
 
         # Load with indefinite keep_alive — our lease system manages memory
         log.info(f"Loading {model_name} into Ollama (keep_alive={OLLAMA_KEEP_ALIVE})...")
-        self.ollama.load_model(model_name, keep_alive=OLLAMA_KEEP_ALIVE,
-                              **({'service_owned':True} if self.durable_inference else {}))
+        try:
+            self.ollama.load_model(model_name, keep_alive=OLLAMA_KEEP_ALIVE,
+                                  **({'service_owned':True} if self.durable_inference else {}))
+        except OllamaLoadExited:
+            if not lease_id or initial is None or not self.durable_inference:
+                raise RuntimeError('Failed load has no exact reservation to retire') from None
+            self.reconcile_initial_reservation(model_name, expected_lease=lease_id)
+            raise
 
         # Get actual VRAM from Ollama ps, and the window it actually got.
         # Both are read AFTER the load and neither is assumed: the window is
@@ -1881,6 +1956,203 @@ class ModelManager:
         self.models[model_id] = mm
         return mm
 
+    def embed_catalogue_mb(self) -> dict:
+        """What the embed backend will hand over, in MB.
+
+        Kept separate from `catalogue_mb` for the reason it exists for the
+        whisper catalogue: this one feeds `_compute_offering` gate paths where
+        merging a 4GB encoder would change what `offering:full` means on every
+        box, for a route that is not chat.
+        """
+        # The model is fetched once by hand into EMBED_MODEL_DIR, so the
+        # hub-cache probe would hide it — check the directory, which is the
+        # same thing hf_model_installed does for a pinned local path.
+        return {
+            model_id: info["memory_mb"]
+            for model_id, info in EMBED_MODELS.items()
+            if Path(config.EMBED_MODEL_DIR).expanduser().is_dir()
+        }
+
+    def _embed_child_log_tail(self, lines: int = 12) -> str:
+        try:
+            with open(config.EMBED_LOG_FILE, "r", errors="replace") as fh:
+                tail = fh.readlines()[-lines:]
+        except OSError:
+            return ""
+        return "".join(tail).strip()
+
+    def _kill_stray_embed(self):
+        """Terminate any embed child the gateway doesn't own.
+
+        Same shape and same guard as `_kill_stray_whisper`.
+        """
+        owned = {
+            mm.embed_process.pid
+            for mm in self.models.values()
+            if mm.backend == Backend.EMBED and mm.embed_process
+        }
+        try:
+            out = subprocess.run(
+                ["pgrep", "-f", "embed_server.py"],
+                capture_output=True, text=True,
+            )
+        except Exception as e:
+            log.warning(f"Could not scan for stray embed processes: {e}")
+            return
+        for line in out.stdout.split():
+            try:
+                pid = int(line)
+            except ValueError:
+                continue
+            if pid in owned or pid == os.getpid():
+                continue
+            if not self._is_embed_server(pid):
+                log.debug(f"pid {pid} matched the embed pattern but is not one; leaving it")
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                log.info(f"Killed stray embed process {pid}")
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                log.warning(f"Failed to kill stray embed process {pid}: {e}")
+
+    @staticmethod
+    def _is_embed_server(pid: int) -> bool:
+        """True only if `pid` is genuinely an embed child we own."""
+        try:
+            out = subprocess.run(
+                ["ps", "-o", "uid=,command=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            return False
+        line = out.stdout.strip()
+        if not line:
+            return False
+        uid_s, _, cmd = line.partition(" ")
+        try:
+            if int(uid_s.strip()) != os.getuid():
+                return False
+        except ValueError:
+            return False
+        toks = cmd.split()
+        if not toks:
+            return False
+        if toks[0] != EMBED_PYTHON:
+            return False
+        return EMBED_SCRIPT in toks[1:]
+
+    def embed_child_alive(self, mm: ManagedModel) -> bool:
+        """Is the child behind this entry still answering?"""
+        if mm.embed_process is not None and mm.embed_process.poll() is not None:
+            return False
+        return self.embed.health() is not None
+
+    def load_embed_model(self, model_name: str) -> ManagedModel:
+        """Start the embed child on demand. Blocking, like `load_whisper_model`."""
+        match = match_embed_model(model_name)
+        if match is None:
+            raise RuntimeError(f"{model_name} is not an embedding model on this box")
+        model_id, repo, memory_mb = match
+
+        if model_id in self.models:
+            mm = self.models[model_id]
+            if self.embed_child_alive(mm):
+                mm.last_used = time.time()
+                mm.request_count += 1
+                return mm
+            log.warning(
+                f"embed child for {model_id} is not answering — reloading it"
+            )
+            self.unload(model_id, force=True)
+
+        # Work wins: a resident child keeps serving, a NEW one does not start
+        # while somebody else is using this device.
+        self.refuse_if_device_in_use(model_id)
+
+        # One child per port — swap out the other embed model first. There is
+        # one model today, but the swap block is here so the rule is one place.
+        for existing, mm in list(self.models.items()):
+            if mm.backend != Backend.EMBED:
+                continue
+            if mm.in_flight:
+                raise EmbedBusy(
+                    f"{existing} is serving {mm.in_flight} embed(s); "
+                    f"loading {model_id} would kill the child mid-request"
+                )
+            log.info(f"Unloading {existing} to make room for {model_id}")
+            self.unload(existing, force=True)
+
+        # Fit before spawn — same reason as every other load gate.
+        avail_mb = capacity.collect().get("memory_available_mb", 0)
+        if not capacity.fits(memory_mb, avail_mb):
+            self._refuse_for_capacity(
+                model_id, memory_mb, avail_mb,
+                catalogue={**self.catalogue_mb(), **self.embed_catalogue_mb()},
+            )
+
+        self._kill_stray_embed()
+
+        lease_id = self._request_lease(model_id, memory_mb, before_load=True)
+
+        config.EMBED_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+        config.EMBED_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+        log.info(f"Starting embed child for {repo} on {EMBED_HOST}:{EMBED_PORT}...")
+        with open(config.EMBED_LOG_FILE, "a") as child_log:
+            proc = subprocess.Popen(
+                [
+                    EMBED_PYTHON, EMBED_SCRIPT,
+                    "--model", str(config.EMBED_MODEL_DIR),
+                    "--host", EMBED_HOST,
+                    "--port", str(EMBED_PORT),
+                    "--spool", str(config.EMBED_SPOOL_DIR),
+                    "--revision", config.EMBED_REVISION,
+                ],
+                stdout=child_log,
+                stderr=subprocess.STDOUT,
+            )
+
+        ready = False
+        for _ in range(EMBED_STARTUP_TIMEOUT):
+            if proc.poll() is not None:
+                self._release_lease_quietly(lease_id)
+                tail = self._embed_child_log_tail()
+                raise RuntimeError(
+                    f"embed child for {repo} exited early (code {proc.returncode})"
+                    + (f": {tail}" if tail else "")
+                )
+            health = self.embed.health()
+            if health and health.get("revision") == config.EMBED_REVISION:
+                ready = True
+                break
+            time.sleep(1)
+
+        if not ready:
+            proc.terminate()
+            self._release_lease_quietly(lease_id)
+            raise RuntimeError(
+                f"embed child for {repo} did not become healthy in "
+                f"{EMBED_STARTUP_TIMEOUT}s"
+            )
+
+        now = time.time()
+        mm = ManagedModel(
+            name=model_id,
+            backend=Backend.EMBED,
+            memory_mb=memory_mb,
+            lease_id=lease_id,
+            port=EMBED_PORT,
+            loaded_at=now,
+            last_used=now,
+            request_count=1,
+            managed=True,
+            embed_process=proc,
+        )
+        self.models[model_id] = mm
+        return mm
+
     # -- the pool (Backend.EXO) --
 
     def resolve_exo_tier(self, tier: str) -> ManagedModel:
@@ -2270,7 +2542,7 @@ class ModelManager:
         )
         return lease_id
 
-    def reconcile_initial_reservation(self, model_name: str):
+    def reconcile_initial_reservation(self, model_name: str, *, expected_lease=None):
         """Explicit recovery under held queue admission, never a retry timer.
 
         This retires a known initial allocation; it neither unloads a model nor
@@ -2294,7 +2566,7 @@ class ModelManager:
                     all(isinstance(row, dict) and isinstance(row.get('name'), str) and
                         row['name'].removesuffix(':latest') != name.removesuffix(':latest')
                         for row in running))
-        return initial.reconcile_absent(model_name, confirm_absent=absent)
+        return initial.reconcile_absent(model_name, confirm_absent=absent, expected_lease=expected_lease)
 
     def _request_lease(self, model_name: str, memory_mb: int, *, before_load: bool = False) -> Optional[str]:
         """Lease memory for a model on the shared GPU resource.
@@ -2826,7 +3098,11 @@ class ModelManager:
             # successful durable queue drain may enter qualified cleanup. An
             # idle timer or force flag is not that authority.
             raise RuntimeError('Whisper cleanup requires a drained queue handoff')
-        if strict and mm.backend not in (Backend.OLLAMA, Backend.VLM, Backend.WHISPER):
+        # EMBED is a child we started and own; a flipped in_flight flag is the
+        # same uncertainty whisper has, so hold it to the same rule.
+        if strict and mm.backend == Backend.EMBED and not require_confirmed:
+            raise RuntimeError('Embedding cleanup requires a drained queue handoff')
+        if strict and mm.backend not in (Backend.OLLAMA, Backend.VLM, Backend.WHISPER, Backend.EMBED):
             raise RuntimeError('Backend unload is not qualified for durable accounting')
 
         if mm.backend == Backend.EXO:
@@ -2872,6 +3148,19 @@ class ModelManager:
         elif mm.backend == Backend.LLAMA:
             result = self.llama.stop(mm.port)
             log.info(f"Stopped llama-server: {result}")
+        elif mm.backend == Backend.EMBED:
+            if mm.embed_process:
+                try:
+                    mm.embed_process.terminate()
+                    try:
+                        mm.embed_process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        mm.embed_process.kill()
+                    log.info(f"Stopped embed child for {mm.name}")
+                except Exception as e:
+                    log.warning(f"embed stop error: {e}")
+            else:
+                self._kill_stray_embed()
         elif mm.backend == Backend.WHISPER:
             if strict:
                 from .whisper_lifecycle import stop_owned_whisper

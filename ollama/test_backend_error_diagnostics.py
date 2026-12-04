@@ -60,6 +60,7 @@ def fake_aiohttp(response):
 def bare_client():
     value = client.OllamaClient.__new__(client.OllamaClient)
     value.base_url = "http://offline"
+    value.model_backends = {}
     value._with_num_ctx = lambda model, payload:payload
     return value
 
@@ -71,7 +72,7 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
                       and n.name=="stream" and any(isinstance(v,ast.Name) and v.id=="saw_tool_calls"
                                                   for v in ast.walk(n)))
         helpers = [next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name)
-                   for name in ("_failure_frames","_fix_tool_calls")]
+                   for name in ("_failure_frames","_fix_tool_calls","_ollama_finish_reason")]
         helpers.insert(0,next(n for n in tree.body if isinstance(n,ast.Assign)
                               and any(isinstance(t,ast.Name) and t.id=="_FAILURE_FINISH_REASON"
                                       for t in n.targets)))
@@ -100,6 +101,25 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(choice.get("finish_reason")=="stop"
                              for frame in payloads for choice in frame.get("choices",[])))
         return payloads, failures[0]
+
+    def test_mlx_prefill_oom_fingerprint_is_diagnostic_only(self):
+        # Public build path in the 0.40.17 runtime message. The persisted
+        # Wafer observation records 244 bytes and the first 12 hash digits.
+        detail = ("mlx runner failed: panic: mlx: [METAL] Command buffer execution failed: "
+                  "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory). "
+                  "at /Users/runner/work/ollama/ollama/build/darwin-sources/"
+                  "_deps/mlx-c-src/mlx/c/transforms.cpp:73")
+        body = json.dumps({"error": detail}).encode()
+        error = client._backend_error(500, "status", 0, body)
+        self.assertEqual(error.diagnostics()["detail_sha256"], "92e884a3ec12")
+        self.assertEqual(error.diagnostics()["detail_len"], 244)
+        self.assertEqual(error.subtype, "mlx_metal_oom")
+        self.assertFalse(error.completed_generation)
+        self.assertNotIn("/Users/", json.dumps(error.diagnostics()))
+        for other in (client._backend_error(500, "status", 0, body, truncated=True),
+                      client._backend_error(200, "in_stream", 1, detail, parsed=True)):
+            self.assertEqual(other.subtype, "unclassified")
+            self.assertFalse(other.completed_generation)
 
     async def test_status_known_prefix_is_safe(self):
         response = Response(500,json.dumps({"error":"error parsing tool call: "+CANARY}).encode())
@@ -191,17 +211,18 @@ class CompletionDiagnostics(unittest.IsolatedAsyncioTestCase):
         value = bare_client()
         async def resolve(model):
             return types.SimpleNamespace(name=model,backend="ollama")
-        namespace = dict(json=json,CompletionRequest=types.SimpleNamespace,
+        sampling = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_ollama_sampling_kwargs")
+        namespace = dict(json=json,ChatRequest=types.SimpleNamespace,CompletionRequest=types.SimpleNamespace,
                          _resolve_model=resolve,Backend=types.SimpleNamespace(EXO="exo",OLLAMA="ollama"),
                          mgr=types.SimpleNamespace(ollama=value),
                          OllamaBackendError=client.OllamaBackendError,
                          StreamingResponse=lambda iterator,**kwargs:iterator)
-        exec(compile(ast.Module(body=[route],type_ignores=[]),"exact-completions-route","exec"),namespace)
+        exec(compile(ast.Module(body=[sampling,route],type_ignores=[]),"exact-completions-route","exec"),namespace)
         with httpx.Client(base_url="http://offline",transport=httpx.MockTransport(
                 lambda request:httpx.Response(status,content=body))) as http:
             value._http=http
             response = await namespace["_completions_direct"](
-                types.SimpleNamespace(model="fixture",prompt="fixture",stream=True))
+                types.SimpleNamespace(model="fixture",prompt="fixture",stream=True,temperature=None,max_tokens=None))
             return [json.loads(line) for line in response]
 
     async def test_inband_error_ends_ndjson_with_safe_failure(self):

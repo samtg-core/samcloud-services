@@ -53,6 +53,13 @@ def metal_policy(reading):
             'device_inuse_bytes': device * 1024 * 1024}
 
 
+def fits_locked_envelope(required_bytes, total_bytes, wired_limit_bytes,
+                         kernel_wired_bytes, device_inuse_bytes):
+    """Check a measured Metal envelope independently of reclaimable pages."""
+    return (required_bytes <= wired_limit_bytes
+            and required_bytes + kernel_wired_bytes + device_inuse_bytes <= total_bytes)
+
+
 class LoadCapacityPending(Exception):
     """Positive capacity observation: retain the queued call and group claims."""
 
@@ -96,7 +103,7 @@ class LoadCapacityGate:
             # counters may overlap, but their sum is a conservative upper bound
             # until their actual overlap is proven. Free RAM remains informative,
             # but does not veto the same queue-owned fixed placement a second time.
-            if required > limit or required + wired + device > total:
+            if not fits_locked_envelope(required, total, limit, wired, device):
                 pending.append(binding.expected.binding.rank)
         if pending:
             raise LoadCapacityPending(pending)

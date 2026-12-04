@@ -1,0 +1,317 @@
+"""Two accepted calls still belong to the same physical resource and journal."""
+from pathlib import Path
+import tempfile
+import unittest
+
+from .inference_arbiter import Arbiter, StintPolicy
+
+
+class ParallelAdmission(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'queue.sqlite'
+        self.policy = StintPolicy(parallel_models=('qwen','inkling'))
+        self.journal = Arbiter(self.path, stint_policy=self.policy)
+        self.addCleanup(lambda: self.journal.close())
+
+    def enqueue(self, model, key=None, operation='chat'):
+        grant = self.journal.submit('seat', key or model, 'gpu-0', model)
+        execution = self.journal.enqueue(grant['id'], 'seat', 'call', {'operation':operation})
+        return grant['id'],execution['id']
+
+    def dispatch(self, permission=True):
+        return self.journal.dispatch_next('gpu-0', permitted_model=lambda *_: True,
+                                          permitted_pair=lambda *_: permission)
+
+    def test_pair_runs_only_with_confirmed_permission_and_cleans_up_both_orders(self):
+        for primary_first in (True,False):
+            with self.subTest(primary_first=primary_first):
+                a,ax = self.enqueue('qwen', 'q'+str(primary_first))
+                b,bx = self.enqueue('inkling','i'+str(primary_first))
+                self.assertEqual(ax, self.dispatch()['execution']['id'])
+                self.assertIsNone(self.dispatch(False))
+                self.assertIsNone(self.dispatch(None))
+                self.assertEqual(bx, self.dispatch()['execution']['id'])
+                self.assertIsNone(self.dispatch())
+                for gid,eid in ([(a,ax),(b,bx)] if primary_first else [(b,bx),(a,ax)]):
+                    self.journal.finish(eid,{'ok':True})
+                    self.journal.request_release(gid,'seat')
+                    self.assertEqual(self.journal.get(gid,'seat')['state'], 'released')
+
+    def test_surviving_owner_can_pair_again_after_primary_releases(self):
+        first, x = self.enqueue('qwen')
+        survivor, y = self.enqueue('inkling')
+        self.dispatch()
+        self.dispatch()
+        self.journal.request_release(first, 'seat')
+        self.journal.finish(x, {'ok': True})
+        peer, z = self.enqueue('qwen', 'next-turn')
+        self.assertIsNone(self.dispatch(None))
+        self.assertEqual(self.journal.get(survivor, 'seat')['parallel_slot'], 1)
+        self.assertEqual(self.dispatch()['execution']['id'], z)
+        self.assertEqual(self.journal.execution(y, 'seat')['state'], 'running')
+        self.assertEqual(self.journal.get(survivor, 'seat')['parallel_slot'], 0)
+        self.assertEqual(self.journal.get(peer, 'seat')['parallel_slot'], 1)
+        for gid, eid in ((survivor, y), (peer, z)):
+            self.journal.request_release(gid, 'seat')
+            self.journal.finish(eid, {'ok': True})
+            self.assertEqual(self.journal.get(gid, 'seat')['state'], 'released')
+
+    def test_primary_followup_rechecks_permission_and_preserves_fifo(self):
+        for waiting in (False, True):
+            with self.subTest(waiting=waiting):
+                primary, x = self.enqueue('qwen', f'q-{waiting}')
+                peer, y = self.enqueue('inkling', f'i-{waiting}')
+                self.dispatch()
+                self.dispatch()
+                self.journal.finish(x, {'ok': True})
+                z = self.journal.enqueue(primary, 'seat', 'next', {'operation': 'chat'})['id']
+                self.assertIsNone(self.dispatch(None))
+                if waiting:
+                    third, third_call = self.enqueue('large')
+                    self.assertIsNone(self.dispatch())
+                else:
+                    self.assertEqual(self.dispatch()['execution']['id'], z)
+                    self.assertEqual(self.journal.execution(y, 'seat')['state'], 'running')
+                    self.journal.finish(z, {'ok': True})
+                self.journal.finish(y, {'ok': True})
+                if waiting:
+                    self.assertEqual(self.dispatch()['execution']['id'], z)
+                    self.journal.finish(z, {'ok': True})
+                self.journal.request_release(primary, 'seat')
+                self.journal.request_release(peer, 'seat')
+                if waiting:
+                    self.assertEqual(self.dispatch()['execution']['id'], third_call)
+                    self.journal.finish(third_call, {'ok': True})
+                    self.journal.request_release(third, 'seat')
+
+    def test_fifo_head_cannot_be_skipped(self):
+        self.enqueue('qwen')
+        self.enqueue('large')
+        self.enqueue('inkling')
+        self.dispatch()
+        self.assertIsNone(self.dispatch())
+
+    def test_model_lifecycle_operation_cannot_share(self):
+        self.enqueue('qwen')
+        self.enqueue('inkling',operation='model_unload')
+        self.dispatch()
+        self.assertIsNone(self.dispatch())
+
+    def test_restart_preserves_both_uncertain_owners(self):
+        a,ax = self.enqueue('qwen')
+        b,bx = self.enqueue('inkling')
+        self.dispatch()
+        self.dispatch()
+        self.journal.close()
+        self.journal = Arbiter(self.path, stint_policy=self.policy)
+        self.journal.quarantine_running()
+        self.enqueue('inkling','later')
+        self.assertIsNone(self.dispatch())
+        for gid,eid in ((a,ax),(b,bx)):
+            self.assertEqual(self.journal.get(gid,'seat')['state'], 'uncertain')
+            self.assertEqual(self.journal.execution(eid,'seat')['state'], 'uncertain')
+
+
+class CapacityAdmission(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.journal = Arbiter(Path(temp.name) / "queue.sqlite", stint_policy=StintPolicy(capacity_parallel=True))
+        self.addCleanup(self.journal.close)
+
+    enqueue = ParallelAdmission.enqueue
+    dispatch = ParallelAdmission.dispatch
+
+    def test_admits_three_then_refills_without_the_original_primary(self):
+        a, ax = self.enqueue('a')
+        _, bx = self.enqueue('b')
+        _, cx = self.enqueue('c')
+        _, dx = self.enqueue('d')
+        self.assertEqual(ax, self.dispatch()['execution']['id'])
+        self.assertEqual(bx, self.dispatch()['execution']['id'])
+        self.assertEqual(cx, self.dispatch()['execution']['id'])
+        self.assertIsNone(self.dispatch(False))
+        self.journal.finish(ax, {'ok': True})
+        self.journal.request_release(a, 'seat')
+        self.assertEqual(dx, self.dispatch()['execution']['id'])
+
+    def test_candidate_must_fit_with_every_owner_and_cannot_skip_head(self):
+        self.enqueue('a')
+        self.enqueue('b')
+        self.enqueue('c')
+        self.enqueue('d')
+        self.dispatch()
+        self.dispatch()
+        self.assertIsNone(self.journal.dispatch_next(
+            'gpu-0', permitted_pair=lambda _, active, candidate: (active, candidate) != ('b', 'c')))
+        self.assertEqual('c', self.dispatch()['grant']['model'])
+
+    def test_second_model_borrows_past_a_head_waiting_on_the_running_model(self):
+        owner, ox = self.enqueue('a', 'owner')
+        self.assertEqual(ox, self.dispatch()['execution']['id'])
+        waiter, wx = self.enqueue('a', 'waiter')
+        lane_b, bx = self.enqueue('b', 'lane-b')
+        started = self.dispatch()
+        self.assertEqual(bx, started['execution']['id'])
+        self.assertEqual(1, self.journal.get(lane_b, 'seat')['parallel_slot'])
+        self.assertEqual('running', self.journal.execution(ox, 'seat')['state'])
+        self.assertEqual('queued', self.journal.execution(wx, 'seat')['state'])
+        self.assertEqual('queued', self.journal.get(waiter, 'seat')['state'])
+
+    def test_grants_on_one_model_never_overtake_each_other(self):
+        owner, ox = self.enqueue('a', 'owner')
+        self.dispatch()
+        _, first_a = self.enqueue('a', 'a-first')
+        b1, first_b = self.enqueue('b', 'b-first')
+        _, second_b = self.enqueue('b', 'b-second')
+        _, second_a = self.enqueue('a', 'a-second')
+        self.assertEqual(first_b, self.dispatch()['execution']['id'])
+        # b is running now, and a is running: neither queue may jump its own head.
+        self.assertIsNone(self.dispatch())
+        self.journal.finish(ox, {'ok': True})
+        self.journal.request_release(owner, 'seat')
+        self.assertEqual(first_a, self.dispatch()['execution']['id'])
+        self.assertEqual('queued', self.journal.execution(second_a, 'seat')['state'])
+        self.assertEqual('queued', self.journal.execution(second_b, 'seat')['state'])
+        self.journal.finish(first_b, {'ok': True})
+        self.journal.request_release(b1, 'seat')
+        self.assertEqual(second_b, self.dispatch()['execution']['id'])
+        self.assertEqual('queued', self.journal.execution(second_a, 'seat')['state'])
+
+    def test_capacity_check_still_refuses_a_candidate_past_a_busy_head(self):
+        self.enqueue('a', 'owner')
+        self.dispatch()
+        _, wx = self.enqueue('a', 'waiter')
+        _, bx = self.enqueue('b', 'lane-b')
+        _, cx = self.enqueue('c', 'after-b')
+        # b does not fit beside a. It is refused, and c behind it does not skip it.
+        self.assertIsNone(self.journal.dispatch_next(
+            'gpu-0', permitted_pair=lambda _, active, candidate: candidate != 'b'))
+        for eid in (wx, bx, cx):
+            self.assertEqual('queued', self.journal.execution(eid, 'seat')['state'])
+        self.assertIsNone(self.dispatch(False))
+        self.assertEqual(bx, self.dispatch()['execution']['id'])
+
+
+class ParallelWorkers(unittest.IsolatedAsyncioTestCase):
+    async def test_one_wake_starts_both_workers_while_their_grants_remain_owned(self):
+        import asyncio
+        from .inference_supervisor import Supervisor
+
+        entered = []
+        both = asyncio.Event()
+        finish = asyncio.Event()
+        async def execute(grant, call):
+            entered.append(grant['id'])
+            if len(entered) == 2:
+                both.set()
+            await finish.wait()
+            return {'ok': True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Supervisor(Path(tmp)/'q', execute, lambda _: True,
+                           stint_policy=StintPolicy(parallel_models=('a','b')))
+            try:
+                s.permitted_pair = lambda *_: True
+                for name in ('a','b'):
+                    g = s.journal.submit(name, name, 'gpu', name, lifetime='execution')
+                    s.journal.enqueue(g['id'], name, 'ask', {'operation':'chat'})
+                s.pump('gpu')
+                await asyncio.wait_for(both.wait(),2)
+                self.assertEqual(len(s.workers),2)
+                self.assertEqual(len(set(entered)),2)
+            finally:
+                finish.set()
+                await asyncio.gather(*list(s.workers.values()))
+                s.close()
+
+
+class PairCapacityEvidence(unittest.TestCase):
+    def test_requires_two_current_residencies_distinct_leases_and_backends(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        client = SimpleNamespace(_backend=lambda model: 'http://'+model)
+        runtime = SimpleNamespace(manager=SimpleNamespace(ollama=client),capacity=SimpleNamespace())
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        a = ('qwen', SimpleNamespace(backend='ollama'), 'lease-1')
+        b = ('inkling', SimpleNamespace(backend='ollama'), 'lease-2')
+        source.observed_residency = {('gpu','qwen'):a, ('gpu','inkling'):b}
+        allowed = lambda: source.permitted_pair('gpu','qwen','inkling')
+        self.assertTrue(allowed())
+        for bad in (('inkling',None,None), ('inkling',b[1],'lease-1'),
+                    ('inkling',SimpleNamespace(backend='mlx-vlm'),'lease-2')):
+            source.observed_residency['gpu','inkling'] = bad
+            self.assertFalse(allowed())
+        source.observed_residency['gpu','inkling'] = b
+        source.permitted_model.return_value = None
+        self.assertFalse(allowed())
+        source.permitted_model.return_value = True
+        client._backend = lambda _: 'http://same'
+        self.assertFalse(allowed())
+
+    def test_native_pair_requires_live_worker_and_distinct_staged_reservation(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        runtime = SimpleNamespace(capacity=SimpleNamespace())
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        first = ('gpu', 'loop')
+        second = ('gpu', 'dflash')
+        source.last_model[first] = {'reason': 'native_worker_active'}
+        expiry = time.time() + 120
+        binding = SimpleNamespace(port=18961)
+        process = SimpleNamespace(returncode=None)
+        worker = SimpleNamespace(binding=binding, execution='exec-1', process=process)
+        incumbent = SimpleNamespace(worker=worker, active={'exec-1': ('lease-1', binding)})
+        candidate = SimpleNamespace(active={}, worker=SimpleNamespace(
+            execution=None, binding=SimpleNamespace(port=18962)))
+        source.native_leases[first] = ('lease-1', expiry, 'exec-1')
+        source.native_leases[second] = ('lease-2', expiry, None)
+
+        def allowed():
+            return source.permitted_native_pair('gpu', 'loop', 'dflash', incumbent, candidate)
+
+        self.assertTrue(allowed())
+        for reservation in (('lease-1', expiry, None), ('lease-2', time.time() - 1, None),
+                            ('lease-2', expiry, 'exec-2')):
+            source.native_leases[second] = reservation
+            self.assertFalse(allowed())
+        source.native_leases[second] = ('lease-2', expiry, None)
+        candidate.worker.binding.port = binding.port
+        self.assertFalse(allowed())
+        candidate.worker.binding.port = 18962
+        process.returncode = 0
+        self.assertFalse(allowed())
+
+    def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from .inference_capacity_source import ManagerCapacitySource
+
+        client = SimpleNamespace(_backend=lambda model: 'http://' + model,
+                                 _model_key=lambda model: model, model_backends={'cold': 'http://cold'})
+        initial = Mock()
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-2'}
+        runtime = SimpleNamespace(manager=SimpleNamespace(ollama=client, initial_reservations=initial),
+                                  capacity=SimpleNamespace(),
+                                  settings=SimpleNamespace(stint_policy=StintPolicy(capacity_parallel=True)))
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        source.observed_residency = {
+            ('gpu', 'warm'): ('warm', SimpleNamespace(backend='ollama'), 'lease-1'),
+            ('gpu', 'cold'): ('cold', None, None),
+        }
+        source.observed_cold_reservations['gpu', 'cold'] = ('lease-2', time.time() + 60)
+        with patch('ollama.config.AUTO_EVICT', False):
+            self.assertTrue(source.permitted_pair('gpu', 'warm', 'cold'))
+            initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'different-lease'}
+            self.assertFalse(source.permitted_pair('gpu', 'warm', 'cold'))

@@ -494,6 +494,9 @@ FOREIGN_MARGIN_MB = max(0, _env_int("FOREIGN_MARGIN_MB", 1024))
 LEASE_CONTENTION_TTL_S = max(0, _env_int("LEASE_CONTENTION_TTL_S", OFFER_WINDOW_S))
 
 # --- backends ---
+# Exact model names mapped to Ollama origins on this provider's host, e.g.
+# {"inkling-2-mini:26b-a5b":"http://127.0.0.1:11435"}. Unlisted models use OLLAMA_BASE.
+OLLAMA_MODEL_BACKENDS = _env("OLLAMA_MODEL_BACKENDS", "{}")
 OLLAMA_BASE = _env("OLLAMA_BASE", "http://localhost:11434")
 MODELS_DIR = Path(_env("MODELS_DIR", str(Path.home() / "models")))
 LLAMA_SERVER_BIN = _env(
@@ -1273,3 +1276,53 @@ EXO_MODEL_DEFAULTS = {
     # called `think` and that is what it is for — and bound the total instead.
     "glm-4.7-flash": {"max_tokens": EXO_MAX_TOKENS},
 }
+
+# --- embeddings (Backend.EMBED) ---
+# A fifth gateway-owned backend, the same shape as the whisper child — a separate
+# process on its own port, started on demand, leased, and killed on cooldown.
+#
+# `google/siglip-so400m-patch14-384`: Apache-2.0, one encoder used for both
+# image and text embeddings. It is fetched ONCE by hand before this service is
+# deployed and is never re-downloaded at runtime — HF_HUB_OFFLINE=1 is the
+# service's own env, and `local_files_only=True` in the child pins it further.
+#
+# The reservation is measured, not guessed — see manager.py's EMBED_MODELS
+# comment, which carries the load-time peak and the measurement step. There
+# is deliberately NO queue.json entry for the embed child: the service and
+# the child run gateway-owned and side-by-side, exactly like whisper, and
+# the box queues inference jobs, not children. The child loads the weights at
+# startup and runs one text and one image before the port opens, so /health
+# answers only after that has been paid.
+EMBED_ENABLED = _env_bool("EMBED_ENABLED", True)
+EMBED_HOST = _env("EMBED_HOST", "127.0.0.1")
+# 8806, one above whisper's 8805. Port 8803 on the box is held by a service on a
+# DIFFERENT account — `lsof` as this account showed nothing while it listened —
+# so the registry's /services list, not a local port probe, is the usable check.
+EMBED_PORT = _env_int("EMBED_PORT", 8806)
+# The interpreter that has transformers and torch. Deliberately NOT the
+# gateway's: the gateway never imports the embedding stack.
+EMBED_PYTHON = _env(
+    "EMBED_PYTHON",
+    str(Path.home() / "code" / "mlx-vlm-server" / ".venv" / "bin" / "python"),
+)
+EMBED_STARTUP_TIMEOUT = _env_int("EMBED_STARTUP_TIMEOUT", 300)
+EMBED_REQUEST_TIMEOUT = _env_int("EMBED_REQUEST_TIMEOUT", 60)
+# Refuse a batch larger than this before reading it. It bounds the child's
+# work per request and loosely the runtime above it: one item is ~1s, so 16 is
+# roughly 16s plus overhead — comfortably inside the request timeout.
+EMBED_MAX_BATCH = _env_int("EMBED_MAX_BATCH", 16)
+EMBED_SPOOL_DIR = Path(
+    _env("EMBED_SPOOL_DIR", str(Path.home() / "var" / "samcloud-services" / "spool" / "embed"))
+)
+EMBED_LOG_FILE = Path(
+    _env("EMBED_LOG_FILE", str(Path.home() / "var" / "samcloud-services" / "logs" / "embed-child.log"))
+)
+# The SigLIP weights, fetched once by hand (comment 7380 records the sha256s).
+# Pinned by the child's --revision argument and reported in /health.
+EMBED_MODEL_DIR = Path(
+    _env("EMBED_MODEL_DIR", str(Path.home() / "var" / "obelisk-services" / "models" / "siglip-so400m-patch14-384"))
+)
+EMBED_REVISION = _env(
+    "EMBED_REVISION",
+    "9fdffc58afc957d1a03a25b10dba0329ab15c2a3",
+)

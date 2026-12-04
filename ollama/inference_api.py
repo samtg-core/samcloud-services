@@ -5,11 +5,13 @@ validation are injected by the service, never supplied by a consumer. HTTP
 requests return promptly; they do not own the worker or its inference lifetime.
 """
 import json
+import os
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .inference_bindings import permits_direct_model
 from .inference_arbiter import Conflict, NotFound, LifecycleStale
 
 
@@ -27,6 +29,11 @@ class CallRequest(BaseModel):
     yield_grant_keys: list[str] = Field(default_factory=list, max_length=32)
 
 
+class OwnerGone(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    grant_keys: list[str] = Field(min_length=1, max_length=64)
+
+
 class LifecycleYield(BaseModel):
     model_config = ConfigDict(extra='forbid')
     grant_key: str = Field(min_length=1, max_length=512)
@@ -34,6 +41,9 @@ class LifecycleYield(BaseModel):
 
 
 def owner(request):
+    binding = getattr(request.state, 'inference_binding', None)
+    if binding is not None:
+        return binding['subject']
     caller = getattr(getattr(request, 'state', None), 'caller', None)
     name = caller.get('username') if isinstance(caller, dict) else None
     if not isinstance(name, str) or not name.strip():
@@ -51,7 +61,7 @@ def public_call(row):
     return result
 
 
-def build_router(supervisor, resolve_model, validate_call):
+def build_router(supervisor, resolve_model, validate_call, *, binding_required=()):
     """resolve_model(model)->(resource, canonical_model); validation is local.
 
     Neither callback may perform inference. Model loading belongs after admission.
@@ -71,11 +81,19 @@ def build_router(supervisor, resolve_model, validate_call):
         except ValueError:
             raise HTTPException(422, 'Invalid inference request') from None
 
+    def checked_owner(request, **selector):
+        identity = owner(request)
+        policy = getattr(request.state, 'inference_binding', None)
+        invoke(lambda: supervisor.journal.check_binding(identity, policy, **selector))
+        return identity
+
     @router.get('/capabilities')
     async def capabilities(request: Request):
         owner(request)
         policy = supervisor.journal.stint_policy
-        return {'stints': {'version': 1, 'enabled': policy is not None,
+        binding = getattr(request.state, 'inference_binding', None)
+        attribution = {'runtime_binding': binding} if binding else {}
+        return {**attribution, 'stints': {'version': 1, 'enabled': policy is not None,
                           'dependency_yield': True,
                           'lifecycle_yield': True,
                           'idle_grace_seconds': policy.idle_grace_seconds if policy else None,
@@ -85,27 +103,49 @@ def build_router(supervisor, resolve_model, validate_call):
     async def submit(body: GrantRequest, request: Request):
         identity = owner(request)
         resource, model = invoke(resolve_model, body.model)
-        return invoke(supervisor.journal.submit, identity, body.key, resource, model, body.lifetime)
+        binding = getattr(request.state, 'inference_binding', None)
+        if binding is not None:
+            permitted = model in binding['models']
+        else:
+            permitted = model not in binding_required or permits_direct_model(
+                request, os.environ.get('SC_INFERENCE_BINDINGS_DIRECTORY'), model)
+        if not permitted:
+            raise HTTPException(403, 'Model outside inference binding')
+        attribution = {k: binding[k] for k in ('issuer', 'subject_id', 'binding')} if binding else None
+        grant = invoke(lambda: supervisor.journal.submit(identity, body.key, resource, model,
+                                                         body.lifetime, runtime_binding=attribution))
+        return {**grant, 'runtime_binding': binding} if binding else grant
 
     @router.post('/yield')
     async def lifecycle_yield(body: LifecycleYield, request: Request):
-        return invoke(supervisor.yield_by_key, owner(request), body.grant_key, body.expected_call_key)
+        return invoke(supervisor.yield_by_key, checked_owner(request, client_key=body.grant_key), body.grant_key, body.expected_call_key)
+
+    @router.post('/grants/yield')
+    async def owner_gone(body: OwnerGone, request: Request):
+        # The owning client process ended (its launcher saw the exit). Each key
+        # is checked like any key-addressed call; unknown keys are reported.
+        identity = owner(request)
+        for key in body.grant_keys:
+            checked_owner(request, client_key=key)
+        return {'grants': invoke(supervisor.yield_by_keys, identity, body.grant_keys)}
 
     @router.get('/grants/{grant_id}')
     async def grant(grant_id: str, request: Request):
-        return invoke(supervisor.journal.get, grant_id, owner(request))
+        return invoke(supervisor.journal.get, grant_id, checked_owner(request, grant_id=grant_id))
 
     @router.post('/grants/{grant_id}/release')
     async def release(grant_id: str, request: Request):
-        return invoke(supervisor.release, grant_id, owner(request))
+        return invoke(supervisor.release, grant_id, checked_owner(request, grant_id=grant_id))
 
     @router.post('/grants/{grant_id}/yield')
     async def yield_grant(grant_id: str, request: Request):
-        return invoke(supervisor.yield_grant, grant_id, owner(request))
+        return invoke(supervisor.yield_grant, grant_id, checked_owner(request, grant_id=grant_id))
 
     @router.post('/grants/{grant_id}/executions', status_code=202)
     async def enqueue(grant_id: str, body: CallRequest, request: Request):
-        identity = owner(request)
+        identity = checked_owner(request, grant_id=grant_id)
+        for key in body.yield_grant_keys:
+            checked_owner(request, client_key=key)
         grant = invoke(supervisor.journal.get, grant_id, identity)
         canonical = invoke(validate_call, grant['model'], body.request)
         call = invoke(lambda: supervisor.journal.enqueue(grant_id, identity, body.key, canonical,
@@ -115,12 +155,13 @@ def build_router(supervisor, resolve_model, validate_call):
 
     @router.get('/executions/{execution_id}')
     async def execution(execution_id: str, request: Request):
-        return public_call(invoke(supervisor.journal.execution, execution_id, owner(request)))
+        identity = checked_owner(request, execution_id=execution_id)
+        return public_call(invoke(supervisor.journal.execution, execution_id, identity))
 
     @router.get('/executions/{execution_id}/events')
     async def events(execution_id: str, request: Request,
                      after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=1000)):
-        identity = owner(request)
+        identity = checked_owner(request, execution_id=execution_id)
         return invoke(lambda: supervisor.journal.events(execution_id, identity, after=after, limit=limit))
 
     return router

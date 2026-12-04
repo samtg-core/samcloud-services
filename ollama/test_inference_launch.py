@@ -51,5 +51,35 @@ class Launch(unittest.TestCase):
         self.serve.assert_not_called()
 
 
+class WorkerConfig(unittest.TestCase):
+    def setUp(self):
+        import os
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        os.chmod(self.root, 0o700)
+        self.key = self.root/'key'
+        self.key.write_text('secret')
+        os.chmod(self.key, 0o600)
+
+    def load(self, **extra):
+        import os
+        from .inference_launch import configured_omlx_worker
+        path = self.root/'worker.json'
+        path.write_text(json.dumps(dict({'model': 'splash-offering', 'inventory_model': 'inventory',
+            'port': 15123, 'command': ['/bin/true'], 'key_file': str(self.key),
+            'protocol': 'splash'}, **extra)))
+        os.chmod(path, 0o600)
+        return configured_omlx_worker(path)
+
+    def test_keep_alive_is_optional_validated_and_other_keys_still_refused(self):
+        self.assertIsNone(self.load()[1].keep_alive_seconds)
+        self.assertEqual(self.load(keep_alive_seconds=0)[1].keep_alive_seconds, 0)
+        self.assertEqual(self.load(keep_alive_seconds=600)[1].keep_alive_seconds, 600)
+        for bad in (-1, '300', True, 1.5, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'Invalid service-owned'):
+                self.load(keep_alive_seconds=bad) if bad is not None else self.load(idle_hold_seconds=5)
+
+
 if __name__ == '__main__':
     unittest.main()

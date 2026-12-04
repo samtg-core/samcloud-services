@@ -1,4 +1,5 @@
 """Initial allocation intent survives lost replies; no provider/network live."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import closing
 import sqlite3
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from .inference_arbiter import CapacityDeferred, Conflict
-from .inference_reservation import InitialReservations
+from .inference_reservation import InitialReservations, ReservationExceedsCapacity
 from .manager import ModelManager
 from . import manager as manager_module
 
@@ -50,6 +51,74 @@ class InitialReservation(unittest.TestCase):
         self.assertEqual(saved['lease_id'], 'exact')
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(saved['intent'])
+
+    def test_configured_lease_priority_reaches_the_registry_request(self):
+        # Ticket 1242: a whole-device model queued at normal priority held the
+        # registry line ahead of the crew's lanes. 'low' waits behind them.
+        store = self.open(lease_priority={'qwen': 'low'})
+        self.assertEqual(self.reserve(store), 'exact')
+        self.assertEqual(self.client.request_lease.call_args.kwargs['priority'], 'low')
+
+    def test_unconfigured_model_sends_no_priority(self):
+        self.assertEqual(self.reserve(), 'exact')
+        self.assertNotIn('priority', self.client.request_lease.call_args.kwargs)
+
+    def test_lease_priority_must_name_a_model_and_a_known_level(self):
+        for bad in ({'other': 'low'}, {'qwen': 'critical'}, {'qwen': 'background'}):
+            with self.assertRaises(ValueError):
+                self.open(lease_priority=bad)
+
+    def test_cold_fit_preserves_exclusive_budget_and_larger_weight_estimate(self):
+        store = self.open(budgets={'qwen': 61440}, exclusive_models=['qwen'],
+                          cold_load_mb={'qwen': 28672})
+        self.assertEqual(store.load_requirement('qwen', 21000), 28672)
+        self.assertEqual(store.load_requirement('qwen', 30000), 30000)
+        self.assertEqual(store.required_memory('qwen', 28672), 61440)
+        with self.assertRaises(ReservationExceedsCapacity):
+            store.load_requirement('qwen', 61441)
+        self.client.request_lease.assert_not_called()
+
+    def test_exclusive_wait_survives_restart_and_releases_the_promoted_row(self):
+        opts = dict(budgets={'qwen': 61440}, exclusive_models=['qwen'], wait=True)
+        self.client.request_lease.return_value = dict(self.receipt, status='queued')
+        with self.assertRaises(CapacityDeferred):
+            self.reserve(self.open(**opts))
+        self.client.request_lease.assert_called_once_with(resource_id='gpu', service_id='service',
+            ttl_seconds=3600, exclusive=True, wait=True)
+        saved = self.store.snapshot('qwen')
+        self.assertEqual((saved['memory_mb'], saved['exclusive']), (61440, 1))
+        with self.assertRaises(Conflict):
+            self.reserve(self.open(budgets={'qwen': 61440}))
+        self.client.list_leases.return_value = [self.lease(memory_mb=None, exclusive=1,
+                                                         expires_at=self.receipt['expires_at'])]
+        self.assertEqual(self.reserve(self.open(**opts)), 'exact')
+        self.open(**opts).reconcile_absent('qwen', confirm_absent=lambda _: True)
+        self.client.release_lease.assert_called_once_with('exact')
+        self.client.request_lease.assert_called_once()
+
+    def test_old_shared_journal_preserves_an_existing_waiter_after_upgrade(self):
+        # Construct a journal with the schema that predates exclusive grants.
+        self.path = self.path.with_name('legacy.sqlite')
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE initial_reservations (
+                model TEXT PRIMARY KEY, resource TEXT NOT NULL, memory_mb INTEGER NOT NULL,
+                ttl_seconds INTEGER NOT NULL, intent TEXT NOT NULL, state TEXT NOT NULL,
+                lease_id TEXT, expires_at TEXT)""")
+            db.execute("INSERT INTO initial_reservations VALUES('qwen','gpu',100,3600,'key','queued','exact',NULL)")
+        self.path.chmod(0o600)
+        store = self.open()
+        self.client.list_leases.return_value = [self.lease(expires_at=self.receipt['expires_at'])]
+        self.assertEqual(self.reserve(store), 'exact')
+        self.assertEqual(store.snapshot('qwen')['exclusive'], 0)
+        self.client.request_lease.assert_not_called()
+
+    def test_direct_exclusive_grant_requires_exact_exclusive_readback(self):
+        store = self.open(budgets={'qwen': 61440}, exclusive_models=['qwen'], wait=True)
+        with self.assertRaises(Conflict):
+            self.reserve(store)
+        self.assertEqual(store.snapshot('qwen')['state'], 'unknown')
+        self.assertEqual(store.snapshot('qwen')['lease_id'], 'exact')
+        self.client.release_lease.assert_not_called()
 
     def test_handed_off_receipt_is_not_reused_after_reopen_or_failed_load(self):
         self.reserve()
@@ -336,11 +405,20 @@ class InitialReservation(unittest.TestCase):
                 store = self.open(models={state:'gpu'})
                 self.client.request_lease.reset_mock()
                 with closing(sqlite3.connect(self.path)) as db, db:
-                    db.execute('INSERT INTO initial_reservations VALUES(?,?,?,?,?,?,?,?)',
+                    db.execute('INSERT INTO initial_reservations VALUES(?,?,?,?,?,?,?,?,0)',
                                (state,'gpu',100,3600,'intent',state,'exact','2099-01-01T00:00:00Z'))
                 with self.assertRaises(Conflict):
                     store.reserve(state, resource='gpu', service_id='service', memory_mb=200, ttl_seconds=3600)
                 self.client.request_lease.assert_not_called()
+
+    def test_capacity_snapshot_can_read_while_reservation_writer_holds_fence(self):
+        self.reserve()
+        with ThreadPoolExecutor(1) as worker:
+            with self.store._owned():
+                observed = worker.submit(self.store.snapshot, 'qwen').result(2)
+                self.assertEqual(observed['lease_id'], 'exact')
+                self.assertEqual(observed['state'], 'handed_off')
+        self.client.request_lease.assert_called_once()
 
     def test_competing_owner_cannot_send_through_same_journal(self):
         with self.store._owned():
@@ -388,6 +466,24 @@ class InitialReservation(unittest.TestCase):
         manager.ollama.load_model.assert_called_once()
         self.client.request_lease.assert_called_once()
         self.assertEqual(manager.models, {})
+
+    def test_load_child_exit_retires_exact_claim_after_provider_absence(self):
+        from .ollama_client import OllamaLoadExited
+        manager = object.__new__(ModelManager)
+        manager.models, manager.durable_inference, manager.initial_reservations = {}, True, self.store
+        manager.ollama = SimpleNamespace(memory_estimate_mb=Mock(return_value=100),
+            list_models=Mock(return_value=[{'name':'qwen'}]), list_running=Mock(return_value=[]),
+            load_model=Mock(side_effect=OllamaLoadExited()))
+        with patch.object(manager_module, 'RESOURCE_ID', 'gpu'), \
+             patch.object(manager_module, 'SERVICE_ID', 'service'), \
+             patch.object(manager_module, 'LEASE_TTL', 3600), \
+             patch.object(manager, 'refuse_if_device_in_use'), \
+             patch.object(manager_module.capacity, 'collect', return_value={'memory_available_mb':10000}):
+            with self.assertRaises(OllamaLoadExited):
+                manager.load_ollama_model('qwen')
+        self.assertEqual(self.open().snapshot('qwen')['state'], 'retired')
+        self.client.release_lease.assert_called_once_with('exact')
+        manager.ollama.load_model.assert_called_once()
 
     def test_reconcile_exact_absent_provider_retires_before_new_allocation(self):
         self.reserve()
@@ -461,6 +557,9 @@ class InitialReservation(unittest.TestCase):
                 manager.reconcile_initial_reservation('qwen')
             self.client.release_lease.assert_not_called()
         manager.ollama.list_running.return_value = []
+        with self.assertRaises(Conflict):
+            manager.reconcile_initial_reservation('qwen', expected_lease='another-load')
+        self.client.release_lease.assert_not_called()
         manager.models['qwen'] = object()
         with self.assertRaises(Conflict):
             manager.reconcile_initial_reservation('qwen')

@@ -76,11 +76,12 @@ class ManagerResidency:
             snapshot = self.actor.store.snapshot(allocation)
         except Conflict:
             return False
+        check_size = self.require_size if isinstance(self.require_size, bool) else model in self.require_size
         return (self.actor.has_current_receipt(allocation) and
                 snapshot['lease_id'] == mm.lease_id and
                 snapshot['resource'] == self.models[model] and
                 snapshot['model'] == mm.name and
-                (not self.require_size or snapshot['memory_mb'] >= mm.memory_mb))
+                (not check_size or snapshot['memory_mb'] >= mm.memory_mb))
 
     def begin(self, model):
         if self.paused:
@@ -139,6 +140,20 @@ class ManagerResidency:
         task.add_done_callback(finished)
         return task
 
+    async def _read_owned(self, model, mm, allocation, predecessor):
+        store = self.actor.store
+        # Claim keeps unload out; confirm object/link again after I/O.
+        read = self._own(model,asyncio.create_task(asyncio.to_thread(
+            self.manager.sc.list_leases,resource_id=self.models[model],
+            service_id=store.service,status='active')))
+        rows = await asyncio.shield(read)
+        if self.manager.models.get(model) is not mm or mm.lease_id != predecessor:
+            raise Conflict('manager model/lease changed during ownership read')
+        matches = [row for row in rows if row.get('id') == predecessor]
+        if len(matches) != 1:
+            raise Conflict('current registry read does not prove exact lease')
+        return store.register(allocation,resource=self.models[model],model=mm.name,receipt=matches[0])
+
     async def _renew(self, model, mm):
         store = self.actor.store
         allocation = self.allocation(model)
@@ -149,17 +164,22 @@ class ManagerResidency:
         try:
             if snapshot is None or snapshot['pending_id'] is None:
                 predecessor = mm.lease_id
-                # Claim keeps unload out; confirm object/link again after I/O.
-                read = self._own(model,asyncio.create_task(asyncio.to_thread(
-                    self.manager.sc.list_leases,resource_id=self.models[model],
-                    service_id=store.service,status='active')))
-                rows = await asyncio.shield(read)
-                if self.manager.models.get(model) is not mm or mm.lease_id != predecessor:
-                    raise Conflict('manager model/lease changed during ownership read')
-                matches = [row for row in rows if row.get('id') == predecessor]
-                if len(matches) != 1:
-                    raise Conflict('current registry read does not prove exact lease')
-                store.register(allocation,resource=self.models[model],model=mm.name,receipt=matches[0])
+                registered = await self._read_owned(model, mm, allocation, predecessor)
+                if registered['exclusive']:
+                    # Core rolls over shared byte grants only. Renew this exact
+                    # exclusive ID and keep its finite ceiling visible.
+                    store.forget_confirmation(allocation)
+                    renew = self._own(model, asyncio.create_task(asyncio.to_thread(
+                        self.manager.sc.renew_lease, predecessor, self.ttl)))
+                    response = await asyncio.shield(renew)
+                    if (not isinstance(response, dict) or response.get('lease_id') != predecessor
+                            or response.get('status') != 'active'):
+                        raise Conflict('exclusive renewal unconfirmed')
+                    current = await self._read_owned(model, mm, allocation, predecessor)
+                    if current['expires_at'] != response.get('expires_at'):
+                        raise Conflict('exclusive renewal expiry differs from registry')
+                    self._notify(model)
+                    return dict(current, outcome='covered', renewal_reason=response.get('reason'))
             else:
                 # A lost reply/restart must retry the persisted predecessor/key,
                 # not register an old pointer over it or make another allocation.
@@ -203,3 +223,81 @@ class ManagerResidency:
         await self.actor.drain()
         for model in self.tasks:
             self._release_ready(model)
+
+
+class NativeResidencyRenewal:
+    """Roll a native worker's shared lease over through the residency actor.
+
+    The same store and rollover actor renew Ollama residency, keyed by the
+    configured model. A native worker is not a manager model, so its
+    lifecycle supplies the exact lease link instead of `manager.models`.
+    In-place renewal is capped at granted_at + max_total_s (one LEASE_TTL
+    for these grants), so only a rollover keeps a busy worker past it.
+    No unload, release-and-reacquire or fresh allocation happens here.
+    """
+
+    def __init__(self, actor, client, *, model, resource, ttl_seconds):
+        if (not model or not resource or type(ttl_seconds) is not int or ttl_seconds <= 0):
+            raise ValueError('configured model, resource and positive TTL required')
+        self.actor, self.client = actor, client
+        self.model, self.resource, self.ttl = model, resource, ttl_seconds
+
+    async def _read(self, lease):
+        rows = await asyncio.to_thread(self.client.list_leases, resource_id=self.resource,
+                                       service_id=self.actor.store.service)
+        matches = [row for row in rows if isinstance(row, dict) and row.get('id') == lease] \
+            if isinstance(rows, list) else []
+        if len(matches) != 1:
+            raise Conflict('current registry read does not prove the exact native lease')
+        return matches[0]
+
+    async def register(self, lease):
+        """Link the worker's exact current lease; returns its expiry timestamp."""
+        from .inference_residency import _expiry
+        receipt = await self._read(lease)
+        snapshot = self.actor.store.register(self.model, resource=self.resource,
+                                             model=self.model, receipt=receipt)
+        if snapshot['lease_id'] != lease or snapshot['pending_id'] is not None:
+            raise Conflict('native residency link differs from worker lease')
+        return _expiry(snapshot['expires_at'])
+
+    async def renew(self, lease):
+        """Return (lease, expiry) of the covered successor, or raise to retry later."""
+        from .inference_residency import _expiry
+        store = self.actor.store
+        snapshot = store.snapshot(self.model)
+        if snapshot['pending_id'] is None:
+            if snapshot['lease_id'] != lease:
+                raise Conflict('native residency link differs from worker lease')
+            await self.register(lease)  # fresh receipt before a new handover
+        elif snapshot['lease_id'] != lease:
+            raise Conflict('pending native handover differs from worker lease')
+        # A lost reply leaves the intent pending; the next call resends its key.
+        result = await self.actor.observe(self.actor.begin(self.model, ttl_seconds=self.ttl))
+        current = store.snapshot(self.model)
+        if current['pending_id'] is not None or current['lease_id'] == lease:
+            raise Conflict('native residency renewal unconfirmed')
+        if result.get('outcome') != 'covered' or current['state'] != 'covered':
+            # The successor is the exact link now even if it ended: report it
+            # as already expired so the worker is retired at its next idle.
+            return current['lease_id'], 0.0
+        return current['lease_id'], _expiry(current['expires_at'])
+
+    async def retire(self, lease, *, confirm_absent):
+        """After confirmed worker exit: release the linked lease and end the residency."""
+        from .inference_reservation import needs_settlement
+        store = self.actor.store
+        snapshot = store.snapshot(self.model)
+        if snapshot['pending_id'] is not None or snapshot['lease_id'] != lease:
+            raise Conflict('native residency link differs from settled worker lease')
+        if snapshot['state'] == 'retired':
+            return
+        row = await self._read(lease)
+        if row.get('status') in ('active', 'queued') or needs_settlement(row):
+            if confirm_absent() is not True:
+                raise Conflict('native worker absence changed before lease release')
+            released = await asyncio.to_thread(self.client.release_lease, lease)
+            if not isinstance(released, dict) or released.get('status') not in ('released', 'cancelled', 'settled'):
+                raise Conflict('native lease release unconfirmed')
+            row = await self._read(lease)
+        store.retire(self.model, row)

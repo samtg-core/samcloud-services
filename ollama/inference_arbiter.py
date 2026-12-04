@@ -9,15 +9,37 @@ can be used as an arbiter; this module alone is not a deployed queue.
 Owners passed here must come from verified authentication, not request bodies.
 Only the service execution supervisor calls finish/quarantine, never clients.
 """
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import sqlite3
 import time
 import uuid
+
+
+
+# A writer that meets a reader's lock waits; it does not drop committed-to-be
+# work (#1803). On 3 Dec a read-only `sqlite3` query held a SHARED lock on the
+# rollback-journal queue for ~4 min; `append_event`'s COMMIT failed with
+# `database is locked` after the 10 s busy timeout, the transaction rolled back,
+# the supervisor task died, and the call stayed `running` with no worker.
+# WAL (below) removes reader/writer blocking; this bound covers a journal that
+# could not be switched to WAL, or a writer-writer collision.
+COMMIT_BUSY_CEILING_S = 60.0
+
+
+def _busy(error):
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (code & 0xff) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(error).lower()
+    return 'database is locked' in message or 'database is busy' in message
 
 
 class NotFound(Exception):
@@ -66,9 +88,45 @@ class StintPolicy:
     """
     idle_grace_seconds: float | None = None
     fairness_seconds: float | None = None
+    parallel_models: tuple[str, ...] = ()
+    capacity_parallel: bool = False
+    # Head-of-line bound (ticket 1242). A queued call that capacity keeps out
+    # (another model is resident) may be passed by other models' turns for at
+    # most this long. After it, no other model's turn starts past it and an
+    # incumbent that started after it began waiting hands off at its next call
+    # boundary, so the resident goes idle and the existing idle-eviction path
+    # makes room. Ranked by `priority`: a lower-priority head never holds back
+    # higher-priority work. None (the default) keeps the old skip-past rule.
+    head_wait_seconds: float | None = None
+    priority: tuple[tuple[str, str], ...] = ()
+
+    PRIORITY_RANK = {'low': 0, 'normal': 1, 'high': 2}
+
+    def rank(self, model):
+        return self.PRIORITY_RANK[dict(self.priority).get(model, 'normal')]
+
+    @property
+    def parallel_enabled(self):
+        return self.capacity_parallel or bool(self.parallel_models)
 
     def __post_init__(self):
-        for value in (self.idle_grace_seconds, self.fairness_seconds):
+        if type(self.capacity_parallel) is not bool or (self.capacity_parallel and self.parallel_models):
+            raise ValueError("choose either capacity-based or legacy model-pair scheduling")
+        names = self.parallel_models
+        if not isinstance(names, (tuple, list)) or (names and
+                (len(names) != 2 or any(not isinstance(n, str) or not n.strip() for n in names)
+                 or names[0] == names[1])):
+            raise ValueError('parallel scheduling requires two distinct model names')
+        object.__setattr__(self, 'parallel_models', tuple(names))
+        priority = self.priority.items() if isinstance(self.priority, Mapping) else self.priority
+        try:
+            priority = tuple(sorted((str(m), str(v)) for m, v in priority))
+        except (TypeError, ValueError):
+            raise ValueError('stint priority must map model names to low, normal or high') from None
+        if any(not m.strip() or v not in self.PRIORITY_RANK for m, v in priority):
+            raise ValueError('stint priority must map model names to low, normal or high')
+        object.__setattr__(self, 'priority', priority)
+        for value in (self.idle_grace_seconds, self.fairness_seconds, self.head_wait_seconds):
             if value is None:
                 continue
             if (isinstance(value, bool) or not isinstance(value, (int, float)) or
@@ -93,6 +151,25 @@ class Arbiter:
         self.db = sqlite3.connect(path, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        # WAL: readers (queue-watch, turn-hold-report, health reports, an
+        # operator's sqlite3) never block this writer, and it never blocks them.
+        # The mode is persistent in the file; switching needs a moment with no
+        # other connection mid-transaction, so a refusal is logged and retried
+        # on the next open rather than failing the service (#1803).
+        try:
+            mode = self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if not _busy(error):
+                raise
+            mode = 'busy'
+        self.journal_mode = str(mode).lower()
+        if self.journal_mode != 'wal':
+            logging.getLogger(__name__).warning(
+                'Inference journal stays in %s mode; readers can delay commits until the next open',
+                self.journal_mode)
+        # FULL, not WAL's usual NORMAL: an acknowledged grant, call or terminal
+        # result is the durable record clients reattach to after a crash, and
+        # NORMAL may lose the last commits on power loss.
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS grants (
@@ -110,8 +187,10 @@ class Arbiter:
                 updated REAL NOT NULL,
                 UNIQUE(owner,client_key)
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS one_resource_owner
-                ON grants(resource) WHERE state IN ('granted','uncertain');
+            CREATE TABLE IF NOT EXISTS inference_grant_bindings (
+                grant_id TEXT PRIMARY KEY REFERENCES grants(id),
+                issuer TEXT NOT NULL, subject_id TEXT NOT NULL, binding TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS executions (
                 id TEXT PRIMARY KEY,
                 grant_id TEXT NOT NULL REFERENCES grants(id),
@@ -185,6 +264,24 @@ class Arbiter:
             ):
                 if name not in columns:
                     self.db.execute(f'ALTER TABLE grants ADD COLUMN {name} {declaration}')
+            if 'parallel_slot' not in columns:
+                self.db.execute("ALTER TABLE grants ADD COLUMN parallel_slot INTEGER NOT NULL DEFAULT 0 "
+                                "CHECK(parallel_slot IN (0,1))")
+            if stint_policy and stint_policy.capacity_parallel:
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_primary_owner ON grants(resource) "
+                                "WHERE state IN ('granted','uncertain') AND parallel_slot=0")
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_model ON grants(resource,model) "
+                                "WHERE state IN ('granted','uncertain')")
+                self.db.execute('DROP INDEX IF EXISTS one_owner_per_slot')
+                self.db.execute('DROP INDEX IF EXISTS one_resource_owner')
+            elif stint_policy and stint_policy.parallel_models:
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_slot ON grants(resource,parallel_slot) "
+                                "WHERE state IN ('granted','uncertain')")
+                self.db.execute('DROP INDEX IF EXISTS one_resource_owner')
+            else:
+                # Refuse an incompatible downgrade while two live owners need reconciliation.
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_resource_owner ON grants(resource) "
+                                "WHERE state IN ('granted','uncertain')")
             self.db.execute('UPDATE grants SET queue_order=seq WHERE queue_order IS NULL')
             self.db.execute("""UPDATE grants SET stint_started=COALESCE(stint_started,updated),
                 idle_since=COALESCE(idle_since,updated)
@@ -202,12 +299,33 @@ class Arbiter:
     def close(self):
         self.db.close()
 
+    def _commit(self, ceiling=None):
+        """COMMIT, waiting out a lock rather than discarding the work.
+
+        A COMMIT that fails with SQLITE_BUSY leaves the transaction open and may
+        be retried (sqlite.org/lang_transaction.html). Each attempt already waits
+        the connection's busy timeout; this loop retries until the ceiling, then
+        raises so the caller rolls back. Any other error raises at once.
+        """
+        deadline = time.monotonic() + (COMMIT_BUSY_CEILING_S if ceiling is None else ceiling)
+        delay = 0.05
+        while True:
+            try:
+                self.db.execute("COMMIT")
+                return
+            except sqlite3.OperationalError as error:
+                if not _busy(error) or time.monotonic() >= deadline:
+                    raise
+                logging.getLogger(__name__).warning('Inference journal commit waiting on a lock')
+                time.sleep(delay)
+                delay = min(delay * 2, 1.0)
+
     @contextmanager
     def transaction(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
-            self.db.execute("COMMIT")
+            self._commit()
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
@@ -237,13 +355,88 @@ class Arbiter:
         # Called inside a write transaction, including across journal connections.
         return self.db.execute('SELECT COALESCE(MAX(queue_order),0)+1 FROM grants').fetchone()[0]
 
-    def _ready_grant(self, resource, excluding='', permitted_model=None):
+    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=()):
         rows = self.db.execute("""SELECT g.* FROM grants g
             WHERE g.resource=? AND g.state='queued' AND g.id!=? AND EXISTS
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
-        return next((row for row in rows if permitted_model is None or
-                     permitted_model(resource,row['model']) is True),None)
+        place = self._parked_place(resource, excluding)
+        return next((row for row in rows if (place is None or row['queue_order'] <= place)
+                     and row['model'] not in skip_models
+                     and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
+
+    def _aged_head(self, resource, now):
+        """The call that has waited past the head-of-line bound, if any.
+
+        The oldest-placed grant with a queued call among the highest waiting
+        priority. Returned only once that call has waited head_wait_seconds;
+        the caller then refuses to start another model's turn past it.
+        """
+        policy = self.stint_policy
+        if policy is None or policy.head_wait_seconds is None:
+            return None
+        rows = self.db.execute("""SELECT g.*, (SELECT MIN(e.created) FROM executions e
+                WHERE e.grant_id=g.id AND e.state='queued') AS waiting_since
+            FROM grants g WHERE g.resource=? AND g.state='queued' AND EXISTS
+            (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+            ORDER BY g.queue_order""", (resource,)).fetchall()
+        if not rows:
+            return None
+        top = max(policy.rank(row['model']) for row in rows)
+        head = next(row for row in rows if policy.rank(row['model']) == top)
+        if now - head['waiting_since'] < policy.head_wait_seconds:
+            return None
+        return head
+
+    def _aged_waiter(self, resource, incumbent, now):
+        """Whether any other grant's call has waited past the bound at >= the incumbent's priority."""
+        policy = self.stint_policy
+        if policy is None or policy.head_wait_seconds is None:
+            return False
+        rows = self.db.execute("""SELECT g.model FROM grants g WHERE g.resource=? AND g.state='queued'
+            AND g.id!=? AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id
+            AND e.state='queued' AND e.created<=?)""",
+            (resource, incumbent['id'], now - policy.head_wait_seconds)).fetchall()
+        return any(policy.rank(row['model']) >= policy.rank(incumbent['model']) for row in rows)
+
+    def _passes_aged_head(self, candidate, aged):
+        """Whether starting `candidate` would pass a head that has waited too long."""
+        return (aged is not None and candidate is not None and candidate['id'] != aged['id']
+                and candidate['model'] != aged['model']
+                and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
+
+    def _parked_cutoff(self, now=None):
+        grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+        if grace is None:
+            return None
+        return (time.time() if now is None else now) - grace
+
+    def _parked_place(self, resource, excluding=''):
+        """Queue place a parked turn keeps while its own job has the device.
+
+        A turn waiting on its own external job (an image or render lease) gave
+        the device to that job, not its place to other conversations. Nothing
+        queued behind it starts until it returns, yields or is released. With
+        an idle grace configured, the place also lapses with the grace; with
+        none (the default), there is no clock: a long job is genuine work.
+        """
+        cutoff = self._parked_cutoff()
+        row = self.db.execute("""SELECT MIN(queue_order) FROM grants WHERE resource=? AND id!=?
+            AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
+            AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))""",
+            (resource, excluding, cutoff, cutoff)).fetchone()
+        return row[0] if row else None
+
+    def _expire_parked(self, resource, now):
+        """A parked turn whose grace lapsed loses its place, like any idle turn."""
+        cutoff = self._parked_cutoff(now)
+        if cutoff is None:
+            return
+        for row in self.db.execute("""SELECT id FROM grants WHERE resource=? AND state='queued'
+                AND handoff_reason='external_wait' AND (idle_since IS NULL OR idle_since<=?)
+                ORDER BY queue_order""", (resource, cutoff)).fetchall():
+            self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,
+                handoff_reason='idle_grace',updated=? WHERE id=?""", (self._next_order(), now, row['id']))
 
     def pending_models(self, resource):
         """Actual saved inference demand, not an idle requester's affinity."""
@@ -252,10 +445,69 @@ class Arbiter:
             WHERE g.resource=? AND e.state='queued' AND g.state IN ('queued','granted')
                 AND g.release_requested=0 GROUP BY g.model ORDER BY first,g.model''', (resource,))]
 
+    def has_active_model(self, resource, model):
+        """An exact durable owner may still be loading an unlisted model."""
+        return self.db.execute(
+            """SELECT 1 FROM grants WHERE resource=? AND model=?
+               AND state IN ('granted','uncertain') AND active_execution IS NOT NULL LIMIT 1""",
+            (resource, model),
+        ).fetchone() is not None
+
+    def dependency_models(self, resource):
+        """Models of queued dependency calls (compaction, vision) whose parent turn waits on them."""
+        return [row['model'] for row in self.db.execute(
+            """SELECT DISTINCT g.model FROM dependency_continuations h
+               JOIN executions e ON e.id=h.execution_id JOIN grants g ON g.id=e.grant_id
+               WHERE g.resource=? AND h.phase IN ('pending','active') AND e.state='queued'""",
+            (resource,))]
+
+    def turn_held(self, resource, now=None, *, for_service=False):
+        """Whether a conversation turn on this resource still holds it.
+
+        A turn holds the device across all its calls, tool rounds and
+        dependency waits, and lets go when it yields, is released, or has been
+        idle for the stint idle grace. Running and uncertain work always holds.
+        A parent waiting on its dependency (compaction, vision) is held: its
+        continuation is pending or active until the child returns it.
+        Without an idle grace a granted turn holds until it yields or ends.
+
+        for_service: asked on behalf of a queued foreign service lease. A turn
+        parked on its own external job (its lifecycle yield came between tool
+        calls) does not hold the device against that service; it keeps its
+        queue place against other conversations instead.
+        """
+        required(resource)
+        now = time.time() if now is None else now
+        grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+        cutoff = now - grace if grace is not None else None
+        return self.db.execute(
+            """SELECT 1 FROM grants g WHERE g.resource=? AND (
+                   g.state='uncertain'
+                   OR (g.state='granted' AND g.active_execution IS NOT NULL)
+                   OR (g.state='granted' AND g.lifetime='work_session'
+                       AND g.release_requested=0 AND g.yield_requested=0
+                       AND NOT (? AND g.handoff_reason IS 'external_wait')
+                       AND (g.idle_since IS NULL OR ? IS NULL OR g.idle_since > ?))
+                   OR (g.state IN ('queued','granted') AND g.release_requested=0 AND EXISTS
+                       (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
+                        AND h.phase IN ('pending','active'))))
+               LIMIT 1""",
+            (resource, 1 if for_service else 0, cutoff, cutoff),
+        ).fetchone() is not None
+
     def _handoff(self, grant, reason, now):
         """Yield scheduling preference, not residency, saved results or executions."""
         if grant['active_execution'] or grant['state'] != 'granted':
             raise Conflict('cannot hand off running or uncertain work')
+        cutoff = self._parked_cutoff(now)
+        if (reason == 'capacity_changed' and not grant['yield_requested']
+                and grant['handoff_reason'] == 'external_wait'
+                and (cutoff is None or (grant['idle_since'] is not None
+                                        and grant['idle_since'] > cutoff))):
+            # The device went to the turn's own job. Keep the place and the
+            # park; with a grace configured, _expire_parked ends it when it lapses.
+            self.db.execute("UPDATE grants SET state='queued',updated=? WHERE id=?", (now, grant['id']))
+            return
         if (reason == 'capacity_changed' and not grant['yield_requested']
                 and self._has_return_credit(grant['id'])):
             # Physical admission may disappear during handback. Let available
@@ -357,6 +609,12 @@ class Arbiter:
             return None
         row = self.db.execute("SELECT * FROM grants WHERE resource=? AND state='granted'",
                               (resource,)).fetchone()
+        if row is None and policy.idle_grace_seconds is not None:
+            parked = self.db.execute("""SELECT MIN(idle_since) FROM grants WHERE resource=?
+                AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
+                AND idle_since IS NOT NULL""", (resource,)).fetchone()[0]
+            if parked is not None:
+                return parked + policy.idle_grace_seconds
         if (row is None or row['active_execution'] or row['release_requested'] or
                 row['lifetime'] != 'work_session' or self._ready_grant(resource, row['id']) is None):
             return None
@@ -368,7 +626,7 @@ class Arbiter:
             if stamp is not None and interval is not None]
         return min(bounds) if bounds else None
 
-    def submit(self, owner, client_key, resource, model, lifetime='work_session'):
+    def submit(self, owner, client_key, resource, model, lifetime='work_session', *, runtime_binding=None):
         """Retrying the same key finds the same grant; changing its ask conflicts."""
         for value in (owner, client_key, resource, model):
             required(value)
@@ -380,6 +638,11 @@ class Arbiter:
             if old:
                 if (old['resource'], old['model'], old['lifetime']) != (resource, model, lifetime):
                     raise Conflict("idempotency key already names another request")
+                attribution = self.db.execute(
+                    'SELECT issuer, subject_id, binding FROM inference_grant_bindings WHERE grant_id=?',
+                    (old['id'],)).fetchone()
+                if (dict(attribution) if attribution else None) != runtime_binding:
+                    raise Conflict('Grant runtime attribution changed')
                 return dict(old)
             now = time.time()
             grant_id = uuid.uuid4().hex
@@ -387,7 +650,30 @@ class Arbiter:
                 (id,owner,client_key,resource,model,state,created,updated,lifetime,queue_order)
                 VALUES (?,?,?,?,?,'queued',?,?,?,?)""",
                 (grant_id, owner, client_key, resource, model, now, now, lifetime, self._next_order()))
+            if runtime_binding is not None:
+                self.db.execute('INSERT INTO inference_grant_bindings VALUES (?, ?, ?, ?)',
+                                (grant_id, runtime_binding['issuer'], runtime_binding['subject_id'],
+                                 runtime_binding['binding']))
             return dict(self._owned(grant_id, owner))
+
+    def check_binding(self, owner, policy, *, grant_id=None, client_key=None, execution_id=None):
+        """Check immutable journal attribution before serving a caller-facing operation."""
+        selectors = [('g.id', grant_id), ('g.client_key', client_key), ('e.id', execution_id)]
+        supplied = [(field, value) for field, value in selectors if value is not None]
+        if len(supplied) != 1:
+            raise ValueError('Expected exactly one grant selector')
+        field, value = supplied[0]
+        join = 'JOIN executions e ON e.grant_id=g.id' if execution_id is not None else ''
+        row = self.db.execute(f"""SELECT g.model, b.issuer, b.subject_id, b.binding FROM grants g
+            {join} LEFT JOIN inference_grant_bindings b ON b.grant_id=g.id
+            WHERE g.owner=? AND {field}=?""", (owner, value)).fetchone()
+        if row is None and client_key is not None:
+            return  # An unsubmitted parent is valid for the existing dependency protocol.
+        if row is None or any(row[k] != (policy[k] if policy else None)
+                              for k in ('issuer', 'subject_id', 'binding')):
+            raise NotFound()
+        if policy and row['model'] not in policy['models']:
+            raise NotFound()
 
     def get(self, grant_id, owner):
         return dict(self._owned(grant_id, owner))
@@ -502,7 +788,27 @@ class Arbiter:
                 (id,grant_id,client_key,request,state,created,updated,yield_grant_keys)
                 VALUES (?,?,?,?,'queued',?,?,?)""",
                 (execution_id, grant_id, client_key, body, now, now, encoded(list(yield_grant_keys))))
-            if self.stint_policy is not None and grant['state'] == 'queued':
+            grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
+            if (grant['state'] == 'granted' and grant['idle_since'] is not None
+                    and (grace is None or now - grant['idle_since'] < grace)):
+                # The owner returned within its grace: it is no longer idle, so
+                # a follow-up that waits (e.g. behind a parallel borrower) does
+                # not keep burning grace. A return after the grace stays late.
+                self.db.execute('UPDATE grants SET idle_since=NULL WHERE id=?', (grant_id,))
+            parked = (self.stint_policy is not None and grant['state'] == 'queued'
+                      and grant['handoff_reason'] == 'external_wait' and not grant['release_requested'])
+            if parked:
+                cutoff = self._parked_cutoff(now)
+                if cutoff is None or (grant['idle_since'] is not None and grant['idle_since'] > cutoff):
+                    # Back from its own job inside the grace: the turn resumes in
+                    # its kept place, and its admission wait is now unbounded.
+                    self.db.execute("UPDATE grants SET handoff_reason='external_return',updated=? "
+                                    "WHERE id=?", (now, grant_id))
+                else:
+                    self.db.execute("UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,"
+                                    "handoff_reason='idle_grace',updated=? WHERE id=?",
+                                    (self._next_order(), now, grant_id))
+            elif self.stint_policy is not None and grant['state'] == 'queued':
                 # Empty grants don't bank a place while their tools run. A
                 # returning conversation joins when it actually has ready work.
                 returning = self._has_return_credit(grant_id)
@@ -532,7 +838,52 @@ class Arbiter:
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
             return self.execution(execution_id, owner)
 
-    def dispatch_next(self, resource, *, permitted_model=None):
+    def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
+        policy = self.stint_policy
+        if not policy or not policy.parallel_enabled or permitted_pair is None:
+            return None
+        if any(owner['state'] != 'granted' or not owner['active_execution']
+               or owner['release_requested'] or owner['yield_requested'] for owner in owners):
+            return None
+        resource = owners[0]['resource']
+        active_models = {owner['model'] for owner in owners}
+        if continuation is not None:
+            head = self._ready_grant(resource)
+            if (head is not None or continuation['active_execution'] or continuation['release_requested']
+                    or continuation['yield_requested'] or continuation['state'] != 'granted'):
+                return None
+            if self.db.execute("SELECT 1 FROM dependency_continuations WHERE parent_grant_id=? "
+                               "AND phase!='closed'", (continuation['id'],)).fetchone():
+                return None
+            head = continuation
+        else:
+            # A grant waiting on a model that is already running cannot start
+            # until that model's owner hands off. It keeps its place for that
+            # model, and the first ready grant on another model may borrow
+            # capacity past it. Order holds within each model, and a candidate
+            # that fails the capacity check below is not skipped.
+            head = self._ready_grant(resource, skip_models=active_models)
+            aged = self._aged_head(resource, time.time())
+            if aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged):
+                return None
+        if head is None or head['model'] in active_models or head['release_requested']:
+            return None
+        models = active_models | {head['model']}
+        if not policy.capacity_parallel and not models <= set(policy.parallel_models):
+            return None
+        executions = [owner['active_execution'] for owner in owners]
+        placeholders = ','.join('?' for _ in executions)
+        rows = self.db.execute(f"""SELECT e.request FROM executions e WHERE
+            (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
+            (SELECT 1 FROM dependency_continuations h WHERE h.execution_id=e.id AND h.phase!='closed')""",
+            (*executions, head['id'])).fetchall()
+        if len(rows) != len(owners) + 1 or any(json.loads(row['request']).get('operation') != 'chat' for row in rows):
+            return None
+        if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):
+            return None
+        return head
+
+    def dispatch_next(self, resource, *, permitted_model=None, permitted_pair=None):
         """Supervisor only: atomically own one persisted call before dispatch.
 
         Capacity/permission must be checked first. Work-session affinity survives
@@ -544,20 +895,45 @@ class Arbiter:
             if self.db.execute('SELECT 1 FROM resource_waits WHERE resource=?', (resource,)).fetchone():
                 return None
             now = time.time()
+            self._expire_parked(resource, now)
             self._restore_ended_dependencies(resource, now)
-            grant = self.db.execute("SELECT * FROM grants WHERE resource=? "
-                                    "AND state IN ('granted','uncertain')", (resource,)).fetchone()
-            if grant is not None and (grant['state'] == 'uncertain' or
-                                      grant['active_execution'] or grant['release_requested']):
+            owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
+                                     "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
+                                     (resource,)).fetchall()
+            # Additional owners borrow capacity for one call. Clear a
+            # recovered idle borrower without disturbing the remaining owners.
+            for owner in owners[:]:
+                if (owner['parallel_slot'] and owner['state'] == 'granted'
+                        and not owner['active_execution'] and not owner['release_requested']):
+                    self._handoff(owner, 'parallel_call_ended', now)
+                    owners.remove(owner)
+            policy = self.stint_policy
+            named_pair = policy is not None and policy.parallel_enabled and not policy.capacity_parallel
+            if named_pair and len(owners) == 2:
+                primary = self._parallel_candidate(owners[1:], permitted_pair, continuation=owners[0])
+                if primary is None or (permitted_model is not None and
+                        permitted_model(resource, primary['model']) is not True):
+                    return None
+                return self._start_queued_call(primary, 0, now)
+            grant = owners[0] if owners else None
+            slot = 0
+            if len(owners) > 1 or (grant is not None and grant['active_execution']):
+                grant = self._parallel_candidate(owners, permitted_pair)
+                if grant is None:
+                    return None
+                if named_pair and owners[0]['parallel_slot']:
+                    self.db.execute('UPDATE grants SET parallel_slot=0 WHERE id=?', (owners[0]['id'],))
+                slot = 1
+            elif grant is not None and (grant['state'] == 'uncertain' or grant['release_requested']):
                 return None
             dependency_selected = False
-            if grant is not None:
+            if grant is not None and not slot:
                 dependent = self._dispatch_dependency(grant, permitted_model, now)
                 if dependent is False:
                     return None
                 if dependent is not None:
                     grant, dependency_selected = dependent, True
-            if grant is not None and not dependency_selected:
+            if grant is not None and not slot and not dependency_selected:
                 reason = 'explicit_yield' if grant['yield_requested'] else None
                 model_permission = (True if permitted_model is None else
                                     permitted_model(resource,grant['model']))
@@ -577,6 +953,16 @@ class Arbiter:
                             and policy.fairness_seconds is not None and grant['stint_started'] is not None
                             and now - grant['stint_started'] >= policy.fairness_seconds):
                         reason = 'fair_share'
+                if (reason is None and self._aged_waiter(resource, grant, now)
+                        and not self.db.execute("SELECT 1 FROM dependency_continuations "
+                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()):
+                    # Another call at equal or higher priority has waited past
+                    # the bound while this turn kept the device: hand off
+                    # between calls, whatever model either is on. A turn that
+                    # never yields must not hold the device for ever (Obelisk,
+                    # 4 Dec: one 90-minute lane-B turn kept a same-model owner
+                    # waiting 87 min and lane A 37 min).
+                    reason = 'head_wait'
                 if reason is not None:
                     self._handoff(grant, reason, now)
                     grant = None
@@ -586,24 +972,34 @@ class Arbiter:
                     return None
             if grant is None:
                 grant = self._ready_grant(resource,permitted_model=permitted_model)
+                if self._passes_aged_head(grant, self._aged_head(resource, now)):
+                    # Leave the device idle so the resident can be evicted for
+                    # the head, instead of letting another turn pass it again.
+                    return None
             if grant is None:
                 return None
-            call = self.db.execute("SELECT * FROM executions WHERE grant_id=? AND state='queued'",
-                                   (grant['id'],)).fetchone()
-            if call is None:
-                return None
-            started = (grant['stint_started'] if grant['state'] == 'granted'
-                       or self._has_return_credit(grant['id']) else now)
-            self.db.execute("""UPDATE grants SET state='granted',active_execution=?,updated=?,
-                stint_started=?,idle_since=NULL WHERE id=?""",
-                            (call['id'], now, started if started is not None else now, grant['id']))
-            self.db.execute("UPDATE executions SET state='running',wait_reason=NULL,updated=? WHERE id=?", (now, call['id']))
-            # Exactly one resumed call gets the return credit. Subsequent calls
-            # retain the existing stint/fairness policy, including explicit yields.
-            self.db.execute("UPDATE dependency_continuations SET phase='closed' "
-                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],))
-            return {'grant': dict(self._owned(grant['id'], grant['owner'])),
-                    'execution': self.execution(call['id'], grant['owner'])}
+            return self._start_queued_call(grant, slot, now)
+
+    def _start_queued_call(self, grant, slot, now):
+        call = self.db.execute("SELECT * FROM executions WHERE grant_id=? AND state='queued'",
+                               (grant['id'],)).fetchone()
+        if call is None:
+            return None
+        started = (grant['stint_started'] if grant['state'] == 'granted'
+                   or self._has_return_credit(grant['id']) else now)
+        if grant['handoff_reason'] in ('external_wait', 'external_return') and grant['state'] == 'queued':
+            started = grant['stint_started']  # the same turn resumes in its place
+        self.db.execute("""UPDATE grants SET state='granted',active_execution=?,updated=?,parallel_slot=?,
+            stint_started=?,idle_since=NULL,handoff_reason=CASE WHEN handoff_reason='external_wait'
+            THEN 'external_return' ELSE handoff_reason END WHERE id=?""",
+                        (call['id'], now, slot, started if started is not None else now, grant['id']))
+        self.db.execute("UPDATE executions SET state='running',wait_reason=NULL,updated=? WHERE id=?", (now, call['id']))
+        # Exactly one resumed call gets the return credit. Subsequent calls
+        # retain the existing stint/fairness policy, including explicit yields.
+        self.db.execute("UPDATE dependency_continuations SET phase='closed' "
+                        "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],))
+        return {'grant': dict(self._owned(grant['id'], grant['owner'])),
+                'execution': self.execution(call['id'], grant['owner'])}
 
     def admit_next(self, resource):
         """FIFO admission only after the supervisor establishes capacity/permission.
@@ -666,7 +1062,7 @@ class Arbiter:
             row = self._owned(grant_id, owner)
             self._close_parent_continuations(grant_id)
             if row['state'] == 'queued':
-                state = 'cancelled'
+                state = 'released' if row['handoff_reason'] == 'parallel_call_ended' else 'cancelled'
             elif row['active_execution']:
                 state = row['state']
             elif row['state'] in ('released', 'cancelled'):
@@ -695,11 +1091,125 @@ class Arbiter:
                                   (owner, grant_key)).fetchone()
             if row is None:
                 raise NotFound()
-            latest = self.db.execute('SELECT client_key FROM executions WHERE grant_id=? '
+            latest = self.db.execute('SELECT id,client_key,state FROM executions WHERE grant_id=? '
                                      'ORDER BY rowid DESC LIMIT 1', (row['id'],)).fetchone()
             if latest is None or latest['client_key'] != expected_call_key:
                 raise LifecycleStale('lifecycle event does not name the current call boundary')
+            if (self.stint_policy is not None and row['state'] == 'granted'
+                    and row['lifetime'] == 'work_session'
+                    and not row['active_execution'] and not row['release_requested']
+                    and latest['state'] == 'complete' and self._ended_with_tool_calls(latest['id'])):
+                # The model asked for tools, so this turn is not over. A tool
+                # waiting on another service (an image job, sc-queue-wait) is a
+                # tool round: the turn keeps its place until it calls again or
+                # yields (or, with an idle grace configured, until that
+                # lapses). Yielding at once sent the turn to the back of the
+                # queue even when the tool returned in a second (ticket 1192,
+                # Obelisk 2026-12-01 21:56). It is parked, not held: a
+                # queued service lease (the job it waits on) may take the device
+                # meanwhile (ticket 1206), and other conversations still wait.
+                self.db.execute("UPDATE grants SET handoff_reason='external_wait',updated=? WHERE id=?",
+                                (time.time(), row['id']))
+                return dict(self.db.execute('SELECT * FROM grants WHERE id=?', (row['id'],)).fetchone())
             return self._request_yield(row)
+
+    def yield_by_keys(self, owner, grant_keys):
+        """The owner's process is gone: hand off every stint it holds by key.
+
+        Sent once, on the event of the owning client process ending (its
+        launcher saw it exit), never on a clock. There is no call-key fence:
+        the dead owner cannot name its current call, and nothing it could
+        still submit is outstanding. There is no parking either: a gone
+        process is not waiting on its own job, so a parked place is given up
+        too. Running or uncertain work is never cancelled; it drains and then
+        hands off (yield_requested). Unknown keys, another owner's keys and
+        grants already yielded or ended are reported, not refused, so a
+        repeated or late event is harmless.
+        """
+        required(owner)
+        if not isinstance(grant_keys, (tuple, list)) or len(grant_keys) > 64:
+            raise ValueError('bounded grant keys required')
+        for key in grant_keys:
+            required(key)
+        results = []
+        with self.transaction():
+            for key in dict.fromkeys(grant_keys):
+                row = self.db.execute('SELECT * FROM grants WHERE owner=? AND client_key=?',
+                                      (owner, key)).fetchone()
+                if row is None:
+                    # Same answer for nonexistent and other-owner keys.
+                    results.append({'grant_key': key, 'outcome': 'unknown'})
+                    continue
+                if row['lifetime'] != 'work_session':
+                    outcome = 'not_a_stint'  # execution grants end with their call
+                elif row['state'] in ('released', 'cancelled') or row['release_requested']:
+                    outcome = 'ended'
+                elif (row['state'] == 'queued'
+                        and row['handoff_reason'] in ('external_wait', 'external_return')):
+                    # A parked place is kept for an owner coming back from its
+                    # own job. This owner will not come back.
+                    self._close_parent_continuations(row['id'])
+                    self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,
+                        idle_since=NULL,yield_requested=0,handoff_reason='explicit_yield',updated=?
+                        WHERE id=?""", (self._next_order(), time.time(), row['id']))
+                    outcome = 'yielded'
+                elif row['state'] == 'queued' and row['handoff_reason'] == 'explicit_yield':
+                    outcome = 'already_yielded'
+                else:
+                    # Idle goes to the back; running/uncertain drains first.
+                    self._request_yield(row)
+                    after = self._owned(row['id'], owner)
+                    if after['yield_requested']:
+                        outcome = 'yield_requested'
+                    elif row['state'] == 'granted' or after['queue_order'] != row['queue_order']:
+                        outcome = 'yielded'
+                    else:
+                        outcome = 'queued'  # waiting for admission; holds nothing
+                row = self._owned(row['id'], owner)
+                results.append({'grant_key': key, 'outcome': outcome, 'id': row['id'],
+                                'resource': row['resource'], 'state': row['state'],
+                                'yield_requested': bool(row['yield_requested'])})
+        return results
+
+    def _ended_with_tool_calls(self, execution_id):
+        """True only when the saved terminal output affirmatively ended in tool calls."""
+        row = self.db.execute('SELECT result FROM executions WHERE id=?', (execution_id,)).fetchone()
+        documents = []
+        try:
+            result = json.loads(row['result']) if row and row['result'] else None
+        except (TypeError, ValueError):
+            result = None
+        if isinstance(result, dict):
+            documents.append(result)
+            if isinstance(result.get('body'), dict):
+                # A non-streamed call is saved as {"kind": "json", "body": <the
+                # chat completion>}; the completion is the body, not the wrapper.
+                documents.append(result['body'])
+        for (data,) in self.db.execute("SELECT data FROM execution_events WHERE execution_id=? "
+                                       "AND kind='terminal' ORDER BY seq", (execution_id,)):
+            for line in str(data).splitlines():
+                line = line.strip()
+                if not line.startswith('data:'):
+                    continue
+                try:
+                    documents.append(json.loads(line[5:].strip()))
+                except ValueError:
+                    continue
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            message = document.get('message')
+            if isinstance(message, dict) and message.get('tool_calls'):
+                return True
+            for choice in document.get('choices') or ():
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get('finish_reason') == 'tool_calls':
+                    return True
+                message = choice.get('message')
+                if isinstance(message, dict) and message.get('tool_calls'):
+                    return True
+        return False
 
     def request_yield(self, grant_id, owner):
         """A long external tool may yield preference without canceling its job.
@@ -754,6 +1264,9 @@ class Arbiter:
                 idle_since=? WHERE id=?""",
                             ('released' if released else 'granted', now,
                              None if released else now, grant['id']))
+            if grant['parallel_slot'] and not released:
+                # Parallel admission borrows the second slot for this call only.
+                self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
             self._return_dependency(execution_id, now)
 
     def defer_capacity(self, execution_id, reason):

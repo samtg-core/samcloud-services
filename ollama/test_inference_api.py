@@ -41,8 +41,9 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
                 raise ValueError('model must match grant')
             return parsed.model_dump()
 
+        self.binding_required = set()
         self.app = FastAPI()
-        self.app.include_router(build_router(self.s, resolve, validate))
+        self.app.include_router(build_router(self.s, resolve, validate, binding_required=self.binding_required))
         self.app.add_middleware(server.SamcloudAuthMiddleware,
                                 verify_url='https://not-called.invalid', required_scope='services')
         self.auth = patch.object(server, 'AUTH_ENABLED', True)
@@ -91,6 +92,84 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         denied = await self.client.get('/v1/inference/capabilities', headers={'Authorization': ''})
         self.assertEqual(denied.status_code, 401)
         self.assertEqual(self.entered, [])
+
+    async def test_direct_model_allowlist_uses_verified_identity(self):
+        self.binding_required.add('qwen')
+        directory = Path(self.temp.name) / 'direct'
+        directory.mkdir()
+        (directory / 'user-100.json').write_text(json.dumps(['qwen']))
+        identity = {'username': 'runtime', 'owner_id': 'user:100', 'valid': True}
+        path = '/v1/inference/grants'
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            allowed = await self.client.post(path, json=dict(model='qwen', key='allowed'))
+            self.assertEqual(allowed.status_code, 202, allowed.text)
+            self.assertEqual(allowed.json()['owner'], 'runtime')
+            self.assertNotIn('runtime_binding', allowed.json())
+            identity['owner_id'] = 'user:101'
+            denied = await self.client.post(path, json=dict(model='qwen', key='denied'))
+            self.assertEqual(denied.status_code, 403)
+
+    async def test_restricted_offering_requires_a_binding_for_that_model(self):
+        self.binding_required.add('qwen')
+        path = '/v1/inference/grants'
+        payload = dict(model='qwen', key='restricted')
+        denied = await self.client.post(path, json=payload)
+        self.assertEqual(denied.status_code, 403)
+        identity = {'username': 'runtime', 'owner_id': 'user:100', 'valid': True}
+        policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['other'])
+        policy_file = Path(self.temp.name) / 'test-binding.json'
+        headers = {'X-Samcloud-Inference-Binding': 'test-binding'}
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            policy_file.write_text(json.dumps(policy))
+            denied = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(denied.status_code, 403)
+            policy_file.write_text(json.dumps(dict(policy, models=['qwen'])))
+            allowed = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(allowed.status_code, 202)
+            self.assertEqual(allowed.json()['owner'], 'eval-one')
+
+    async def test_scoped_runtime_attribution_and_retirement(self):
+        policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['qwen'])
+        file = Path(self.temp.name) / 'attempt-one.json'
+        file.write_text(json.dumps(policy))
+        headers = {'X-Samcloud-Inference-Binding': 'attempt-one'}
+        identity = {'username': 'runtime', 'owner_id': policy['issuer'], 'valid': True}
+        payload = dict(model='qwen', key='first')
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            path = '/v1/inference/grants'
+            created = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(created.status_code, 202)
+            row = created.json()
+            self.assertEqual((row['owner'], row['runtime_binding']['subject_id']), ('eval-one', 'user:200'))
+            saved = self.s.journal.db.execute('SELECT issuer, subject_id, binding FROM inference_grant_bindings '
+                                              'WHERE grant_id=?', (row['id'],)).fetchone()
+            self.assertEqual(tuple(saved), ('user:100', 'user:200', 'attempt-one'))
+            again = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(again.json()['id'], row['id'])
+            other_file = Path(self.temp.name) / 'attempt-two.json'
+            other_file.write_text(json.dumps(policy))
+            other_headers = {'X-Samcloud-Inference-Binding': 'attempt-two'}
+            grant_path = path + '/' + row['id']
+            self.assertEqual((await self.client.get(grant_path, headers=headers)).status_code, 200)
+            self.assertEqual((await self.client.get(grant_path, headers=other_headers)).status_code, 404)
+            self.assertEqual((await self.client.post(grant_path + '/release', headers=other_headers)).status_code, 404)
+            ordinary = await self.client.get(path + '/' + row['id'])
+            self.assertEqual(ordinary.status_code, 404)
+            unknown = await self.client.get('/v1/inference/future-api', headers=headers)
+            self.assertEqual(unknown.status_code, 403)
+            file.write_text(json.dumps(dict(policy, issuer='user:101')))
+            denied = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(denied.status_code, 403)
+            file.write_text(json.dumps(dict(policy, models=['different'])))
+            denied = await self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(denied.status_code, 403)
+            file.unlink()
+            retired = await self.client.get(path + '/' + row['id'], headers=headers)
+            self.assertEqual(retired.status_code, 403)
+            self.assertEqual(self.entered, [])
 
     async def test_http_submit_poll_reconnect_and_exclusive_handoff(self):
         first = await self.grant()
@@ -160,6 +239,48 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entered, ['creative', 'assistant'])
         self.assertEqual(self.s.journal.get(first, 'creative')['state'], 'queued')
         self.assertEqual((await self.client.post(path)).status_code, 200)
+
+    async def test_owner_gone_yields_by_key_for_the_verified_owner_only(self):
+        first = await self.grant()
+        call = await self.call(first)
+        second = await self.grant(owner='assistant')
+        next_call = await self.call(second, owner='assistant')
+        path = '/v1/inference/grants/yield'
+        foreign = await self.client.post(path, json={'grant_keys': ['turn']},
+                                         headers={'Authorization': 'Bearer assistant-test'})
+        # The assistant's own key 'turn' is its own grant, never creative's.
+        self.assertEqual(foreign.status_code, 200)
+        self.assertEqual(self.s.journal.get(first, 'creative')['yield_requested'], 0)
+        response = await self.client.post(path, json={'grant_keys': ['turn', 'not-submitted']})
+        self.assertEqual(response.status_code, 200, response.text)
+        outcomes = {g['grant_key']: g['outcome'] for g in response.json()['grants']}
+        self.assertEqual(outcomes, {'turn': 'yield_requested', 'not-submitted': 'unknown'})
+        self.assertEqual(self.s.journal.execution(call['id'], 'creative')['state'], 'running')
+        self.gate.set()
+        await asyncio.wait_for(self.s.observe(next_call['id'], 'assistant'), 2)
+        self.assertEqual(self.entered, ['creative', 'assistant'])
+        again = await self.client.post(path, json={'grant_keys': ['turn']})
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual((await self.client.post(path, json={'grant_keys': []})).status_code, 422)
+        self.assertEqual((await self.client.post(path, json={'grant_keys': ['x'], 'session': 'y'})).status_code, 422)
+
+    async def test_owner_gone_route_is_open_to_its_own_binding_only(self):
+        policy = dict(issuer='user:100', subject_id='user:200', subject='eval-one', models=['qwen'])
+        (Path(self.temp.name) / 'attempt-one.json').write_text(json.dumps(policy))
+        (Path(self.temp.name) / 'attempt-two.json').write_text(json.dumps(policy))
+        identity = {'username': 'runtime', 'owner_id': policy['issuer'], 'valid': True}
+        with patch.dict('os.environ', SC_INFERENCE_BINDINGS_DIRECTORY=self.temp.name), patch.object(
+                server.SamcloudAuthMiddleware, '_get_cached', return_value=identity):
+            one = {'X-Samcloud-Inference-Binding': 'attempt-one'}
+            created = await self.client.post('/v1/inference/grants', json={'model': 'qwen', 'key': 'k'},
+                                             headers=one)
+            self.assertEqual(created.status_code, 202)
+            other = await self.client.post('/v1/inference/grants/yield', json={'grant_keys': ['k']},
+                                           headers={'X-Samcloud-Inference-Binding': 'attempt-two'})
+            self.assertEqual(other.status_code, 404)
+            own = await self.client.post('/v1/inference/grants/yield', json={'grant_keys': ['k']}, headers=one)
+            self.assertEqual(own.status_code, 200, own.text)
+            self.assertEqual(own.json()['grants'][0]['outcome'], 'queued')
 
     async def test_execution_grant_cannot_be_changed_to_a_stint_by_yielding(self):
         response = await self.client.post('/v1/inference/grants', json={
