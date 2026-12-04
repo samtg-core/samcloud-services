@@ -498,15 +498,18 @@ class ManagerCapacitySource:
                     # Run 3 keeps the existing demand-driven model estimate.
                     # A deployment may explicitly override it, but starting a
                     # queue does not require a fixed whole-machine reservation.
-                    from .manager import match_whisper_model
+                    from .manager import match_embed_model, match_whisper_model
                     required = settings.reservation_mb.get(model)
                     if model in settings.cold_load_mb:
                         required = None  # Include current provider weight estimate in the cold fit.
-                    whisper = match_whisper_model(model)
-                    if whisper is not None:
+                    catalogued = match_whisper_model(model) or match_embed_model(model)
+                    if catalogued is not None:
                         # The loader uses this same catalogue size. An explicit
                         # reservation can raise it on both sides of the handoff.
-                        required = max(whisper[2], required or 0)
+                        # Without it an embed model fell through to the Ollama
+                        # name guess (4000) while the loader reserved 4096, and
+                        # the mismatched dimensions fenced Slice (ticket 1251).
+                        required = max(catalogued[2], required or 0)
                     if required is None:
                         from .manager import VLM_MODELS
                         vlm=next((info for info in VLM_MODELS.values() if info['default']==model),None)

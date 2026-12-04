@@ -128,6 +128,31 @@ class CapacitySource(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(self.runtime.capacity.permitted('gpu'))
         self.manager.ollama.memory_estimate_mb.assert_not_called()
 
+    async def test_cold_embed_fit_matches_loader_and_respects_larger_budget(self):
+        # Ticket 1251: the staged size must equal what load_embed_model
+        # reserves, or the reservation conflicts and the call goes uncertain.
+        from unittest.mock import Mock
+        from .manager import EMBED_DEFAULT, match_embed_model
+
+        self.manager.ollama = SimpleNamespace(memory_estimate_mb=Mock(return_value=4000))
+        model = EMBED_DEFAULT
+        catalogue_mb = match_embed_model(model)[2]
+        self.assertNotEqual(catalogue_mb, 4000)
+        for override in (None, catalogue_mb - 100, catalogue_mb + 100):
+            with self.subTest(override=override):
+                budgets = {} if override is None else {model: override}
+                self.binding.models = {model: 'gpu'}
+                self.runtime.settings = QueueSettings(
+                    Path(self.tmp.name) / 'queue.sqlite', {model: 'gpu'}, reservation_mb=budgets)
+                required = max(catalogue_mb, override or 0)
+                self.resource['available_memory_mb'] = required - 1
+                await self.source.refresh(self.physical)
+                self.assertEqual(self.source.last['gpu']['reason'], 'registry_capacity')
+                self.resource['available_memory_mb'] = required
+                await self.source.refresh(self.physical)
+                self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.manager.ollama.memory_estimate_mb.assert_not_called()
+
     async def test_existing_sizing_reads_model_estimate_without_allocating_or_loading(self):
         from unittest.mock import Mock
         self.runtime.settings = QueueSettings(Path(self.tmp.name)/'queue.sqlite',{'qwen':'gpu'})
