@@ -281,21 +281,28 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
     async def test_model_load_resolution_does_not_block_queue_or_health(self):
         await self.check_resolver_liveness('load')
 
-    async def check_cold_capacity_wait(self, refusal, reason):
+    async def check_cold_capacity_wait(self, refusal, reason, path='ollama'):
+        """`path` names the auto-load branch: every one must wait, never fence."""
         self.manager.models.clear()
         loads = []
         ready = False
         def load(name):
-            loads.append(name)
+            loads.append('qwen')
             if not ready:
                 raise refusal
-            self.manager.models[name] = self.model
+            self.manager.models['qwen'] = self.model
             return self.model
+        gguf = SimpleNamespace(available_models=lambda: [{'name': 'qwen', 'file': 'qwen.gguf'}])
         with patch.object(server, '_resolve_model', REAL_RESOLVE_MODEL), \
-             patch.object(server, 'match_vlm_model', return_value=None), \
+             patch.object(server, 'match_vlm_model',
+                          return_value=('qwen', 1024) if path == 'vlm' else None), \
              patch.object(server, 'match_exo_tier', return_value=None), \
-             patch.object(self.backend, 'list_models', return_value=[{'name':'qwen'}], create=True), \
-             patch.object(self.manager, 'load_ollama_model', load):
+             patch.object(self.backend, 'list_models',
+                          return_value=[{'name':'qwen'}] if path == 'ollama' else [], create=True), \
+             patch.object(self.manager, 'llama', gguf, create=True), \
+             patch.object(self.manager, 'load_ollama_model', load), \
+             patch.object(self.manager, 'load_vlm_model', load, create=True), \
+             patch.object(self.manager, 'load_llama_model', load, create=True):
             observer = asyncio.create_task(self.call())
             try:
                 await self.wait_for(lambda: self.queue.supervisor.journal.db.execute(
@@ -335,6 +342,39 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
     async def test_cold_reservation_conflict_reaches_saved_capacity_wait(self):
         await self.check_cold_capacity_wait(CapacityDeferred('capacity_unavailable'),
                                             'capacity_unavailable')
+
+    async def test_cold_vlm_reservation_conflict_waits_instead_of_fencing(self):
+        # Obelisk, 4 Dec 03:18: a VLM auto-load refused for capacity came back
+        # as None, the call was marked uncertain and gpu-0 was fenced until an
+        # operator ended it. It must wait for capacity like any other load.
+        await self.check_cold_capacity_wait(CapacityDeferred('capacity_unavailable'),
+                                            'capacity_unavailable', path='vlm')
+
+    async def test_cold_vlm_work_mode_refusal_waits(self):
+        await self.check_cold_capacity_wait(server.capacity.DeviceInUse('synthetic work mode'),
+                                            'work_mode', path='vlm')
+
+    async def test_cold_vlm_fit_refusal_waits(self):
+        await self.check_cold_capacity_wait(server.capacity.InsufficientCapacity('synthetic fit'),
+                                            'capacity_unavailable', path='vlm')
+
+    async def test_cold_gguf_reservation_conflict_waits_instead_of_fencing(self):
+        await self.check_cold_capacity_wait(CapacityDeferred('capacity_unavailable'),
+                                            'capacity_unavailable', path='gguf')
+
+    async def test_cold_gguf_work_mode_refusal_waits(self):
+        await self.check_cold_capacity_wait(server.capacity.DeviceInUse('synthetic work mode'),
+                                            'work_mode', path='gguf')
+
+    async def test_legacy_cold_vlm_reservation_conflict_keeps_http_capacity_answer(self):
+        self.manager.models.clear()
+        with patch.object(server, 'match_vlm_model', return_value=('qwen', 1024)), \
+             patch.object(server, 'match_exo_tier', return_value=None), \
+             patch.object(self.manager, 'load_vlm_model',
+                          side_effect=CapacityDeferred('capacity_unavailable'), create=True):
+            with self.assertRaises(HTTPException) as caught:
+                await REAL_RESOLVE_MODEL('qwen')
+            self.assertEqual(caught.exception.status_code, 503)
 
     async def test_legacy_cold_fit_refusal_keeps_http_capacity_answer(self):
         self.manager.models.clear()
