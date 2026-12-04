@@ -451,6 +451,8 @@ samcloud-services/
 ├── CLAUDE.md                    # Development brief for AI assistants
 ├── SPEC-satellite-agents.md     # Spec: isolated agent environments
 ├── CHANGELOG.md                 # Project history and working notes
+├── changes/                     # One file per change, waiting to fold into CHANGELOG.md
+├── scripts/changelog.py         # check, show and fold the changes/ entries
 ├── requirements.txt             # Python dependencies (the gateway)
 ├── requirements-whisper.txt     # Python dependencies (the whisper child's venv)
 └── ollama/
