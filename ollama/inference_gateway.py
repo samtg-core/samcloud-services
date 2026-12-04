@@ -9,18 +9,32 @@ import asyncio
 import codecs
 import json
 import logging
+import os
 from pathlib import Path
+import shutil
+import tempfile
 
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
 from .inference_api import owner, build_router
-from .inference_arbiter import Conflict
+from .inference_arbiter import CapacityDeferred, Conflict
 from .inference_supervisor import BackendEnded, Supervisor
 from .ollama_client import OllamaBackendError, OllamaRefused
 from .whisper_client import WhisperFailed
+from .embed_client import EmbedFailed
 from .reasoning_request import reasoning_request_error
-from .inference_inputs import InferenceInputs, EmptyInput, InputTooLarge
+from .inference_inputs import InferenceInputs, EmptyInput, InputTooLarge, call_inputs
+
+
+class FetchedFile:
+    """The upload shape `InferenceInputs.capture` reads, over bytes in hand."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    async def read(self, size):
+        chunk, self.raw = self.raw[:size], self.raw[size:]
+        return chunk
 
 
 class StreamCapture:
@@ -159,6 +173,8 @@ class GatewayQueue:
             return await provider.execute(grant, call)
         if call['operation']=='transcription':
             return await self.execute_transcription(grant,call['body'])
+        if call['operation']=='embedding':
+            return await self.execute_embedding(grant,call['body'])
         if call['operation'] in ('model_load', 'model_unload'):
             req_type, handler = (
                 (self.service.LoadRequest, self.service._load_model_direct)
@@ -369,6 +385,180 @@ class GatewayQueue:
             # Unknown retains both input and residency claim. HTTP observation
             # timeout/disconnect is not a backend-completion signal.
 
+    def queues_embedding(self, model):
+        """True when this embedding model has an admission resource here.
+
+        A box whose queue configuration does not name its embedding model
+        keeps the direct route, exactly as before queued embeddings existed.
+        """
+        match = self.service.match_embed_model(model)
+        return match is not None and match[0] in self.models
+
+    async def embedding(self, req, request):
+        """POST /v1/embeddings through the queue (ticket 1251).
+
+        The call waits its turn for gpu-0 like chat and transcription do; it is
+        never refused because the GPU is busy. Plane files are read NOW, with
+        the caller's bearer, because nothing keeps that bearer for later: their
+        bytes are staged as private queued inputs and the bearer is not saved.
+        """
+        identity = owner(request)
+        key = self.request_key(request)
+        resource, canonical = self.resolve(self.service.match_embed_model(req.model)[0])
+        if canonical in self.binding_required:
+            raise HTTPException(403, "Model requires durable inference binding")
+        needs_file = any(isinstance(i, dict) and 'text' not in i and 'file_id' in i for i in req.input)
+        auth = request.headers.get('Authorization')
+        if needs_file and not auth:
+            raise HTTPException(401, {'error': 'missing_bearer', 'message': 'no Authorization header'})
+        items, staged = [], []
+        try:
+            for entry in req.input:
+                if isinstance(entry, str):
+                    items.append({'text': entry})
+                elif isinstance(entry, dict) and 'text' in entry:
+                    items.append({'text': entry['text']})
+                elif isinstance(entry, dict) and 'file_id' in entry:
+                    file_id = entry['file_id']
+                    if type(file_id) is not int or file_id < 1:
+                        raise HTTPException(400, {'error': 'bad_file_id',
+                                                  'message': 'file_id must be a positive integer'})
+                    raw = await self.service._fetch_file_raw(file_id, auth)
+                    try:
+                        captured = await self.inputs.capture(FetchedFile(raw))
+                    except InputTooLarge:
+                        raise HTTPException(413, {'error': 'file_too_large'}) from None
+                    except EmptyInput:
+                        raise HTTPException(400, {'error': 'empty_file'}) from None
+                    staged.append(captured)
+                    items.append({'input': captured.descriptor()})
+                else:
+                    raise HTTPException(400, {'error': 'bad_input_entry',
+                        'message': 'input entries must be a string, {text: ...} or {file_id: ...}'})
+        except BaseException:
+            for copy in staged:
+                try:
+                    await asyncio.to_thread(self.inputs.discard_staged, copy)
+                except Exception:
+                    logging.getLogger(__name__).warning('Unaccepted input cleanup incomplete')
+            raise
+        usage = sum(len(str(i)) for i in req.input)
+        handoff = self.supervisor.prepare(
+            self._prepare_embedding(identity, key, resource, canonical, items, usage, staged))
+        try:
+            grant, execution = await asyncio.shield(handoff)
+        except Conflict as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError:
+            raise HTTPException(422, 'Invalid embedding request') from None
+        row = await self.supervisor.observe(execution['id'], identity)
+        try:
+            await self.cleanup_input(grant, execution['id'])
+        except Exception:
+            logging.getLogger(__name__).warning('Saved execution input cleanup incomplete')
+        return self._result(row)['body']
+
+    async def _prepare_embedding(self, identity, key, resource, canonical, items, usage, staged):
+        install = None
+        async with self.input_handoff:
+            try:
+                grant = self.supervisor.journal.submit(identity, 'embedding:'+key, resource, canonical,
+                                                       lifetime='execution')
+                call = {'operation': 'embedding',
+                        'body': {'model': canonical, 'items': items, 'usage': usage},
+                        'release_after': True}
+                execution = self.supervisor.journal.existing_execution(grant['id'], identity, 'call', call)
+                if execution is None:
+                    install = asyncio.create_task(asyncio.to_thread(
+                        lambda: [self.inputs.install(grant['id'], copy) for copy in staged]))
+                    await asyncio.shield(install)
+                    execution = self.supervisor.journal.enqueue(grant['id'], identity, 'call', call)
+                self.supervisor.pump(resource)
+                return grant, execution
+            finally:
+                if install is None or install.done():
+                    for copy in staged:
+                        try:
+                            await asyncio.to_thread(self.inputs.discard_staged, copy)
+                        except Exception:
+                            logging.getLogger(__name__).warning('Unaccepted input cleanup incomplete')
+
+    def _spool_embedding_inputs(self, sources):
+        """Copy granted inputs where the embed child may read them.
+
+        The child reads only paths inside EMBED_SPOOL_DIR. The queued copy stays
+        in the input store until the saved result retires it.
+        """
+        spool = Path(self.service.config.EMBED_SPOOL_DIR)
+        spool.mkdir(parents=True, exist_ok=True)
+        copies = []
+        try:
+            for source in sources:
+                fd, name = tempfile.mkstemp(dir=spool, suffix='.bin')
+                os.close(fd)
+                copies.append(Path(name))
+                shutil.copyfile(source, name)
+        except BaseException:
+            for copy in copies:
+                copy.unlink(missing_ok=True)
+            raise
+        return copies
+
+    async def execute_embedding(self, grant, body):
+        service = self.service
+        items = body['items']
+        sources = [await asyncio.to_thread(self.inputs.path, grant['id'], item['input'])
+                   for item in items if 'input' in item]
+        texts = [item['text'] for item in items if 'text' in item]
+        try:
+            spooled = await asyncio.to_thread(self._spool_embedding_inputs, sources)
+        except OSError:
+            # Nothing has been loaded or run for this call yet.
+            raise BackendEnded({'kind': 'error', 'status': 502, 'code': 'spool_failed',
+                                'detail': 'Could not spool the input'}) from None
+        sent = False
+        terminal = False
+        try:
+            async with service._embed_gate:
+                try:
+                    mm = await asyncio.to_thread(service.mgr.load_embed_model, grant['model'])
+                except service.LOAD_REFUSALS as error:
+                    # Refused before anything started: wait for capacity, keep
+                    # this execution and its place, never answer 503.
+                    service._load_refusal(error, queue_owned=True)
+                except service.EmbedBusy:
+                    raise CapacityDeferred('capacity_unavailable') from None
+                if service.mgr.claim(mm.name) is None:
+                    raise RuntimeError('Resolved embedder requires claim reconciliation')
+                self.held_claims[grant['active_execution']] = mm.name
+            try:
+                sent = True
+                result = await service.mgr.embed.embed(paths=[str(p) for p in spooled],
+                                                       texts=texts, service_owned=True)
+                terminal = True
+                try:
+                    response = service._embedding_response(
+                        mm.name, ['text' if 'text' in item else 'file' for item in items],
+                        result, body['usage'])
+                except Exception:
+                    raise BackendEnded({'kind': 'error', 'status': 502, 'code': 'embedding_result_invalid',
+                                        'detail': 'Invalid embedding result'}) from None
+                return {'kind': 'json', 'body': response}
+            except EmbedFailed as error:
+                if error.status in (400, 404, 422):
+                    terminal = True
+                    raise BackendEnded({'kind': 'error', 'status': 400, 'code': 'undecodable_input',
+                                        'detail': 'Input could not be decoded'}) from None
+                raise
+            finally:
+                if terminal:
+                    service.mgr.release(self.held_claims.pop(grant['active_execution']))
+                # Unknown retains the residency claim and the queued input.
+        finally:
+            if terminal or not sent:
+                for copy in spooled:
+                    copy.unlink(missing_ok=True)
+
     async def cleanup_input(self, grant, execution_id):
         async with self.input_handoff:
             await self._cleanup_input(grant,execution_id)
@@ -376,13 +566,16 @@ class GatewayQueue:
     async def _cleanup_input(self, grant, execution_id):
         row = self.supervisor.journal.execution(execution_id,grant['owner'])
         call = json.loads(row['request'])
-        if row['state'] not in ('complete','failed') or call.get('operation')!='transcription':
+        descriptors = call_inputs(call)
+        if row['state'] not in ('complete','failed') or not descriptors:
             return
-        try:
-            proof = await asyncio.to_thread(self.inputs.proof,grant['id'],call['body']['input'])
-        except FileNotFoundError:
-            return  # already retired by another saved-result observer
-        self.inputs.retire(self.supervisor.journal,execution_id,grant['owner'],proof=proof)
+        for descriptor in [d for i, d in enumerate(descriptors) if d not in descriptors[:i]]:
+            try:
+                proof = await asyncio.to_thread(self.inputs.proof,grant['id'],descriptor)
+            except FileNotFoundError:
+                continue  # already retired by another saved-result observer
+            self.inputs.retire(self.supervisor.journal,execution_id,grant['owner'],
+                               proof=proof,descriptor=descriptor)
 
     async def compat(self, operation, req, request):
         execution, identity = self.enqueue_compat(operation, req, request)

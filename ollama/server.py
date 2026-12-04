@@ -728,6 +728,24 @@ async def service_docs():
                     f"{config.WHISPER_MAX_UPLOAD_MB}MB per upload."
                 ),
             },
+            "POST /v1/embeddings": {
+                "description": "OpenAI-shaped image and text embeddings, one vector per input in input order",
+                "auth": True,
+                "headers": {"Idempotency-Key": "required when this box queues embeddings; one stable key per job"},
+                "body": {"model": EMBED_DEFAULT,
+                         "input": [{"file_id": 42}, {"text": "a sentence"}, "a plain string"]},
+                "returns": {"object": "list", "data": [{"index": 0, "embedding": [0.0]}]},
+                "notes": (
+                    "Queued: the call waits its turn for the GPU with no "
+                    "deadline and answers when it has run. A busy GPU is not "
+                    "a 503, so do not check capacity before calling. If your "
+                    "HTTP client gives up first, send the same body with the "
+                    "same Idempotency-Key: it rejoins the same job in its "
+                    "place and never computes twice. file_id is a plane file "
+                    "read with your bearer when you call. "
+                    f"Limit: {EMBED_MAX_BATCH} inputs per call."
+                ),
+            },
             "GET /warm": {
                 "description": (
                     "What this node can serve right now: resident (loaded), "
@@ -3322,6 +3340,13 @@ async def embeddings(req: EmbeddingRequest, http_request: Request = None):
             },
         )
 
+    # Under the queue an embedding waits its turn for the GPU like every other
+    # call, rather than answering 503 while somebody else holds it (ticket
+    # 1251). A box whose queue does not name the embedding model keeps the
+    # direct route below.
+    if inference_dispatcher is not None and inference_dispatcher.queues_embedding(req.model):
+        return await inference_dispatcher.embedding(req, http_request)
+
     # Read the inputs FIRST, before any lease. A file the caller cannot read
     # must answer 4xx before a 3.7 GB model boot — the load is the expensive
     # step, and it is the one a bad request must not cost.
@@ -3402,26 +3427,34 @@ async def embeddings(req: EmbeddingRequest, http_request: Request = None):
             except OSError:
                 pass
 
-    # Re-assemble in the CALLER's order, not the child's. The child returns
-    # `paths` and `texts` as two arrays and nothing links them to the input
-    # entries — that is exactly the order-preservation the shape promises, so
-    # it is the gateway's job to join them back up.
+    kinds = [
+        "text" if isinstance(item, str) or "text" in item else "file"
+        for item in req.input
+    ]
+    return _embedding_response(mm.name, kinds, result, sum(len(str(i)) for i in req.input))
+
+
+def _embedding_response(model_name, kinds, result, usage):
+    """The OpenAI-shaped body, in the CALLER's order, not the child's.
+
+    The child returns `paths` and `texts` as two arrays and nothing links them
+    to the input entries — that is exactly the order-preservation the shape
+    promises, so it is the gateway's job to join them back up. `kinds` is
+    "text" or "file" per input entry, in caller order. Shared by the direct
+    route and the queued one.
+    """
     data = []
     path_iter = iter(result.get("paths") or [])
     text_iter = iter(result.get("texts") or [])
-    for item in req.input:
-        if isinstance(item, str):
-            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
-        elif "file_id" in item:
-            data.append({"object": "embedding", "index": len(data), "embedding": next(path_iter)})
-        elif "text" in item:
-            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
+    for kind in kinds:
+        vector = next(text_iter) if kind == "text" else next(path_iter)
+        data.append({"object": "embedding", "index": len(data), "embedding": vector})
 
     return {
         "object": "list",
-        "model": mm.name,
+        "model": model_name,
         "data": data,
-        "usage": {"prompt_tokens": sum(len(str(i)) for i in req.input), "total_tokens": sum(len(str(i)) for i in req.input)},
+        "usage": {"prompt_tokens": usage, "total_tokens": usage},
     }
 
 
