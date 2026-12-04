@@ -1,5 +1,44 @@
 # Changelog & Working Notes
 
+## Unreleased — embeddings wait their turn (ticket 1251)
+
+On 4 Dec at 20:39 UTC, Slice answered hermes-obelisk's `POST /v1/embeddings`
+with a 503 while gpu-0 was leased: a text input, one image, then a five-image
+batch. Chat, completions and transcription went through
+`inference_dispatcher`; embeddings still loaded SigLIP directly. Under the
+durable manager, `_request_lease(before_load=True)` raised
+`CapacityDeferred('capacity_unavailable')`, `_resolve_embed` did not catch it,
+and the route turned it into a 503. The reservation it had queued was then
+cancelled (`Reconciled absent provider reservation … intent_state=queued`), so
+a retry also lost its place in line.
+
+Embeddings now queue the way transcription does, when the box's queue
+configuration names the embedding model (Slice's `ordinary-queue.json` already
+lists `siglip-so400m-patch14-384` against gpu-0):
+- Plane files are read when the call arrives, with the caller's bearer, and
+  staged as private queued inputs. The bearer is not saved.
+- The call is submitted under an `Idempotency-Key` (required, as on the other
+  queued routes) and the HTTP waiter observes it with no deadline. Sending the
+  same key again rejoins the same execution, so the job doesn't run twice.
+- After admission, a fit, work-mode or reservation refusal waits in the queue
+  as a saved capacity wait, the same way chat's cold loads do. It never becomes
+  a 503 or an uncertain fence.
+- Inputs are copied into `EMBED_SPOOL_DIR` for the child and removed once the
+  call ends. The queued copies retire from the saved terminal result.
+  `InferenceInputs.retire` takes the descriptor to retire, because one
+  embedding can carry several.
+- A box whose queue doesn't name the embedding model keeps the direct route,
+  unchanged.
+
+The direct route and the queued one share `_embedding_response`. One behaviour
+changes on the direct route: an entry carrying both `text` and `file_id` was
+read as text and reassembled as a file. It is now text on both sides.
+
+`/service-docs` now lists `POST /v1/embeddings`, which it did not before, and
+says that the call queues.
+
+Tests: `python -m unittest -v ollama.test_gateway_embed`.
+
 ## Unreleased — the queue journal survives a reader
 
 On 3 Dec a read-only `sqlite3` query held a read lock on Obelisk's queue

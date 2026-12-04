@@ -14,6 +14,23 @@ import stat
 import tempfile
 
 
+def call_inputs(request):
+    """Every staged input descriptor a saved call names, in call order.
+
+    A transcription names one upload; an embedding names one per image it was
+    asked for (texts travel in the call itself and are not staged).
+    """
+    body = request.get('body') if isinstance(request, dict) else None
+    if not isinstance(body, dict):
+        return []
+    if request.get('operation') == 'transcription':
+        return [body['input']] if 'input' in body else []
+    if request.get('operation') == 'embedding':
+        return [item['input'] for item in body.get('items', ())
+                if isinstance(item, dict) and 'input' in item]
+    return []
+
+
 class InputTooLarge(ValueError):
     pass
 
@@ -178,19 +195,27 @@ class InferenceInputs:
         self._directory(target.parent,create=False)
         return VerifiedInput(target,descriptor['sha256'],self._verify(target,descriptor))
 
-    def retire(self, journal, execution_id, owner, *, proof=None):
+    def retire(self, journal, execution_id, owner, *, proof=None, descriptor=None):
         """Delete only a saved-terminal execution's own copy; unknown retains it.
 
         Called after the supervisor commits its result, never from an HTTP
         disconnect/finally. Authoritative journal ownership gates the lookup.
+        A call with more than one input (an embedding batch) names the one
+        to retire; a call with exactly one may leave it implicit.
         """
         row = journal.execution(execution_id,owner)
         if row['state'] not in ('complete','failed'):
             return False
         request = json.loads(row['request'])
-        if request.get('operation')!='transcription':
+        descriptors = call_inputs(request)
+        if not descriptors:
             return False
-        descriptor = request['body']['input']
+        if descriptor is None:
+            if len(descriptors)!=1:
+                raise ValueError('name the input to retire')
+            descriptor = descriptors[0]
+        elif descriptor not in descriptors:
+            return False
         target = self._path(row['grant_id'],descriptor)
         # A work-session grant may have another sequential call holding the
         # same input. One finished call is not that other call's completion.
@@ -198,8 +223,7 @@ class InferenceInputs:
                                         (row['grant_id'],)):
             if other['id']==execution_id or other['state'] in ('complete','failed','cancelled'):
                 continue
-            body = json.loads(other['request'])
-            if body.get('operation')=='transcription' and body.get('body',{}).get('input')==descriptor:
+            if descriptor in call_inputs(json.loads(other['request'])):
                 return False
         try:
             self._directory(target.parent,create=False)
