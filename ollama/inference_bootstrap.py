@@ -89,7 +89,8 @@ class QueueSettings:
             reservations = document.get('reservation_mb', {})
             policy = document.get('stint_policy', {})
             if (not isinstance(policy,dict) or
-                    set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models','capacity_parallel'}):
+                    set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models','capacity_parallel',
+                                'head_wait_seconds'}):
                 raise ValueError('explicit service-owned stint policy required')
             binding_required = document.get('binding_required', ())
             exclusive_models = document.get('exclusive_models', ())
@@ -103,7 +104,7 @@ class QueueSettings:
             if reservations and set(reservations) not in (set(document['models']), explicit_models):
                 raise ValueError('Reservation map must cover the catalogue or all explicitly budgeted models')
             return cls(Path(document['journal']), document['models'],
-                       stint_policy=StintPolicy(**policy),
+                       stint_policy=StintPolicy(**policy, priority=document.get('lease_priority', {})),
                        reservation_mb=reservations, source_path=resolved,
                        source_sha256=hashlib.sha256(raw).hexdigest(),
                        shared_queue_wait_s=document.get('shared_queue_wait_s'),
