@@ -1,5 +1,111 @@
 # Changelog & Working Notes
 
+## Unreleased — the queue journal survives a reader
+
+On 3 Dec a read-only `sqlite3` query held a read lock on Obelisk's queue
+journal from about 22:33 to 22:37 UTC. The journal was in rollback mode, where a
+COMMIT needs every reader gone. At 22:34:49 `append_event`'s COMMIT for
+hermes-obelisk's call `bc1a3f32` raised `database is locked` after the 10 s busy
+timeout. `transaction()` rolled the write back and the supervisor task died. The
+engine had finished the call at 22:33:56, but the journal kept it `running` with
+no worker. The resource handoff couldn't drain past it, and Obelisk dispatched
+nothing until an operator recovery at 23:24–23:27. Stats pushes logged the same
+error at 22:35:44 and 22:38:40. queue-watch, turn-hold-report, the health report
+and compute-watch read these journals, so any long reader could do it again.
+
+The queue journal (`Arbiter`) now opens in WAL, so readers never block the
+writer and the writer never blocks them:
+- `synchronous` stays FULL. Clients reattach to acknowledged grants, calls and
+  results after a crash, and WAL's usual NORMAL can lose the last commits on
+  power loss.
+- If the switch is refused (another connection mid-transaction at open), the
+  service logs it and runs in the old mode until the next open.
+- A COMMIT that meets a lock is retried, since the transaction stays open after
+  a busy COMMIT, for up to 60 s (`COMMIT_BUSY_CEILING_S`) before it rolls back
+  and raises. Any other error rolls back at once.
+
+Readers keep working: a `mode=ro` connection of the same OS user reads a WAL
+journal with the writer open or closed. `-wal` and `-shm` inherit the journal's
+0600, which already kept out readers running as another user. The exo receipt
+negative control, which shows that a raw close drops a rollback journal's POSIX
+lock, now pins rollback mode for that test. Under WAL the writer lock lives in
+`-shm` and survives the close. Tests: `ollama/test_journal_reader_lock.py`, 5
+new. Task 1803.
+
+## Unreleased — a second lane admits past a head waiting on the first
+
+The second inkling lane on Obelisk didn't run beside the first. Parallel
+admission only looked at the head of the resource's queue, and returned
+nothing when the head's model was already running. On 3 Dec at 21:44 UTC
+hermes-producer's first lane-B call (`74dbe6e4`) queued fourth, behind two
+hermes-samcloud calls and one hermes-creative call. Those had been waiting on
+lane A since 18:49, behind hermes-obelisk's turn. All three refused, so lane B
+sat idle while capacity read `available / cold_fit` for `-b`.
+
+`_parallel_candidate` now passes over ready grants whose model is already
+running. It takes the first ready grant on another model:
+- a grant waiting on a running model keeps its place for that model;
+- grants on one model never overtake each other;
+- the first grant on another model still has to pass the capacity check. If it
+  is refused, nothing behind it skips it.
+
+The named-pair continuation path is unchanged. Tests:
+`ollama/test_parallel_admission.py`, 3 new; all three fail without the change.
+Task 1796.
+
+## Unreleased — a second inkling lane on Obelisk
+
+Obelisk had one Splash worker for the crew's main model, so one long turn held
+every seat's calls behind it. On 3 Dec hermes-obelisk's build turn held the
+lane for over 3 h, with three seats waiting behind it.
+
+The Obelisk composition now starts a second Splash worker,
+`inkling-2-mini:26b-splash-dflash2-128k-b`:
+- same weights and flags as the first;
+- port 18964, its own cache directory and engine key;
+- 61,440 MB in `queue.json` and `ordinary-queue.json`.
+
+The queue's existing `capacity_parallel` admits a call on one model while a
+call on the other runs, so a seat routed to `-b` advances beside a turn on the
+first lane. Measured on Obelisk at 21:18 UTC, with vision already on Slice:
+- the pool is 131,072 MB, with 69,632 MB free beside the first worker's lease;
+- the first engine's `phys_footprint` is 60 GB, its `--max-memory`;
+- GPU memory in use is 63.8 GB, against `iogpu.wired_limit_mb` 124,518.
+
+Two engines fit the gateway's own locked-envelope check with about 5.6 GB to
+spare. That leaves 8,192 MB of pool, so an Obelisk image job (18,432 MB) waits
+while both lanes are resident. Image's default is Slice.
+
+The worker list is fixed in the sealed launcher, so Obelisk now deploys with a
+launcher template (`deploy/hosts/obelisk/gateway.py`, `LAUNCHER=gateway.py`),
+as Slice does. `reseal.py` adds a `--config` the live composition lacks only
+when that template pins it; otherwise it still refuses. Tests:
+`deploy/sealed/test_reseal.py` (2 new; one fails without the change). Task 1796.
+
+## Unreleased — compaction hands an unfinished request back as work in progress
+
+On 3 Dec hermes-samcloud's turn ran from 03:53 to 08:40 UTC without finishing
+anything. It compacted 63 times. After each compaction the newest message was
+its 03:53 wake brief, re-inserted bare by Hermes's
+`_ensure_compressed_has_user_turn`, and the summary prefix calls the newest
+message "the single source of truth for what to do right now". So it started
+over each time:
+- 93% of its file reads (1,664 of 1,796) were of files already read in an
+  earlier window;
+- `registry/main.py` was read in 57 of the 63 windows;
+- its task list did not move from 04:57 to 08:33.
+
+`samcloud-queue-context` now puts the request on the summary carrier, under
+Hermes's `[STILL IN PROGRESS …]` header and a note that the summary is the
+seat's own progress. The loop then finds the request present and adds no bare
+copy. A replay of the real 08:37 handoff from that session's store: stock gives
+`inserted` with the brief bare; with the change it gives `already_present`,
+with one copy of the brief, marked in progress.
+
+Test: `ollama/test_hermes_queue_context_continues.py`, 8 cases, run with the
+seat's Hermes (cont-hermes-samcloud). The main case fails without the change.
+Task 1808, under P0 1805.
+
 ## Unreleased — a call waiting behind another service's lease says whose
 
 When the registry is short and the model's lease waits in the resource queue,

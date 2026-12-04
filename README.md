@@ -323,6 +323,21 @@ the deliberate exception: on startup the gateway re-applies the *instance's own*
 window, so a gateway restart cannot bounce a model mid-job to change a number.
 The configured window takes effect on the next real load.
 
+## Ollama completion reasons
+
+On `/v1/chat/completions`, both streamed and collected Ollama responses preserve
+native `done_reason: "length"` as OpenAI `finish_reason: "length"`. This means
+the output limit was reached, not that the answer or tool call is complete;
+`length` takes precedence even when tool-call content was emitted. Normal stops
+still return `stop`, or `tool_calls` when tools were emitted. Older responses
+without a reason retain that existing fallback.
+
+Clients must not treat an output-limit stop as a completed summary or action.
+Stock Hermes' compaction guard relies on this distinction. This does not certify
+summary quality, change output/context limits, or change the deadline error
+frames below. Offline route-level regression: `python -m unittest -v
+ollama.test_ollama_finish_reason`.
+
 ## Streaming deadlines
 
 **A timeout is only meaningful relative to every other timeout on the path, and
@@ -492,3 +507,17 @@ throughput and host-health benchmarks are separate.
 Current queue/native deployments may run pinned source ahead of this repository
 main. Record their exact revisions in the deployment configuration; installing
 this harness does not upgrade a serving gateway or prove rail availability.
+
+### Binding-required evaluation offerings
+
+A staged durable inference queue can list exact configured model names in
+its optional `binding_required` array. Native admission for those models
+requires a provider-verified inference binding that allows the requested
+model. The compatibility chat, completion, model-control and transcription
+queue paths refuse binding-required models. For isolated evaluations,
+configure distinct offering names and distinct service-owned cache paths
+and assign one offering to each eval binding. OpenAI model discovery excludes restricted names from its list and single-model
+lookup. Operator inventory can still show them for diagnostics.
+For an existing queue whose ordinary offers use dynamic sizing, provide an
+override for every binding-required offer and leave the ordinary offers
+on dynamic sizing. A full reservation map is also accepted.

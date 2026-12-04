@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from typing import Optional
 
+from . import inference_bindings
 from . import capacity
 from . import config
 from . import prompt_size
@@ -57,14 +58,16 @@ from .manager import (
     ModelManager, Backend, VLM_PORT, VLM_MODELS, hf_model_installed,
     match_vlm_model, match_gguf_model, match_exo_tier,
     WHISPER_MODELS, WHISPER_ALIASES, WHISPER_DEFAULT, match_whisper_model,
+    match_embed_model, EMBED_MODELS, EMBED_DEFAULT, EMBED_MAX_BATCH,
 )
-from .manager import TranscriberBusy
+from .manager import TranscriberBusy, EmbedBusy
 from .exo_client import ExoUnavailable, ExoRequestFailed, ExoStalled
 from .ollama_client import OllamaStalled, OllamaRequestTimeout, OllamaRefused, OllamaBackendError
 from .samcloud import SamcloudClient
 from .ollama_client import OllamaClient
 from .llama_client import LlamaServerClient
 from .whisper_client import WhisperUnavailable, WhisperFailed
+from .embed_client import EmbedUnavailable, EmbedFailed
 
 logging.basicConfig(
     level=logging.INFO,
@@ -291,8 +294,19 @@ class SamcloudAuthMiddleware(BaseHTTPMiddleware):
         key = self._cache_key(token)
         self._cache[key] = (time.time() + AUTH_CACHE_TTL, identity)
 
+    async def _authorized(self, request, identity, call_next):
+        request.state.caller = identity
+        try:
+            request.state.inference_binding = inference_bindings.resolve(
+                request, os.environ.get('SC_INFERENCE_BINDINGS_DIRECTORY'))
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content={'detail': exc.detail})
+        return await call_next(request)
+
     async def dispatch(self, request: Request, call_next):
         if not AUTH_ENABLED or request.url.path in AUTH_EXEMPT_PATHS:
+            if inference_bindings.HEADER in request.headers:
+                return JSONResponse(status_code=403, content={'detail': 'Verified runtime required'})
             return await call_next(request)
 
         auth_header = request.headers.get("Authorization", "")
@@ -305,17 +319,20 @@ class SamcloudAuthMiddleware(BaseHTTPMiddleware):
         token = auth_header  # Forward full "Bearer xxx" header
 
         # Check cache
-        cached = self._get_cached(token)
+        bound = inference_bindings.HEADER in request.headers
+        if bound and httpx.URL(self.verify_url).scheme != "https":
+            return JSONResponse(status_code=503, content={"detail": "Secure runtime verification unavailable"})
+        cache_key = "bound " + token if bound else token
+        cached = self._get_cached(cache_key)
         if cached:
-            request.state.caller = cached
-            return await call_next(request)
+            return await self._authorized(request, cached, call_next)
 
         # Verify with SAMcloud
         try:
             url = self.verify_url
             if self.required_scope:
                 url += f"?scope={self.required_scope}"
-            async with httpx.AsyncClient(verify=False, timeout=10) as client:
+            async with httpx.AsyncClient(verify=bound, timeout=10) as client:
                 resp = await client.get(url, headers={"Authorization": token})
         except Exception as e:
             log.warning(f"SAMcloud verify failed: {e}")
@@ -335,11 +352,10 @@ class SamcloudAuthMiddleware(BaseHTTPMiddleware):
             )
 
         identity = resp.json()
-        self._set_cached(token, identity)
-        request.state.caller = identity
+        self._set_cached(cache_key, identity)
         log.info(f"Verified caller: {identity.get('username')} ({identity.get('role')})")
 
-        return await call_next(request)
+        return await self._authorized(request, identity, call_next)
 
 mgr: Optional[ModelManager] = None
 
@@ -546,12 +562,59 @@ class ChatRequest(BaseModel):
         return self._reasoning_problem or reasoning_request_error(
             {"reasoning_effort": self.reasoning_effort, "max_tokens": self.max_tokens})
 
+class EmbeddingRequest(BaseModel):
+    """OpenAI-shaped embeddings request.
+
+    `input` is a list of either a string or a {"file_id": N} / {"text": "..."}
+    dict. A bare string is accepted as text, the same tolerance OpenAI gives.
+    """
+
+    model: str = EMBED_DEFAULT
+    input: list = []
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if isinstance(self.input, str):
+            self.input = [self.input]
+        if not isinstance(self.input, list) or not self.input:
+            raise ValueError("input must be a non-empty list")
+        for i in self.input:
+            if isinstance(i, str):
+                continue
+            if isinstance(i, dict):
+                keys = set(i.keys())
+                keys = keys & {"text", "file_id"}
+                if keys != set(i.keys()) or len(keys) != 1:
+                    raise ValueError(
+                        "input entries must be a string, {text: ...} or {file_id: ...}"
+                    )
+                v = next(iter(i.values()))
+                if keys == {"text"} and (not isinstance(v, str) or not v.strip()):
+                    raise ValueError("text must be a non-empty string")
+                if keys == {"file_id"} and (type(v) is not int or v < 1):
+                    raise ValueError("file_id must be a positive integer")
+                continue
+            raise ValueError(
+                "input entries must be a string, {text: ...} or {file_id: ...}"
+            )
+        return self
+
+
 class CompletionRequest(BaseModel):
     model: str
     prompt: str
     stream: bool = False          # same reason as ChatRequest
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
+
+
+def _ollama_sampling_kwargs(req: ChatRequest | CompletionRequest) -> dict:
+    options = {}
+    if req.temperature is not None:
+        options['temperature'] = req.temperature
+    if req.max_tokens is not None:
+        options['num_predict'] = req.max_tokens
+    return {'options': options} if options else {}
 
 
 # -- Endpoints --
@@ -883,10 +946,11 @@ async def list_models_openai():
     now = int(time.time())
     seen: set = set()
     data: list[dict] = []
+    restricted = getattr(inference_dispatcher, 'binding_required', ())
 
     def add(model_id: str, owned_by: str, status: str, memory_mb=None,
             context_length=None):
-        if model_id and model_id not in seen:
+        if model_id and model_id not in seen and model_id not in restricted:
             seen.add(model_id)
             entry = {
                 "id": model_id,
@@ -1500,6 +1564,42 @@ def _openai_messages_to_ollama(messages: list[dict]) -> list[dict]:
     return converted
 
 
+LOAD_REFUSALS = (CapacityDeferred, capacity.DeviceInUse, capacity.InsufficientCapacity)
+
+
+def _load_refusal(e, queue_owned: bool):
+    """The one answer every auto-load branch gives to a refusal before load.
+
+    All three exceptions are raised before any provider work for this request:
+    the reservation was refused (409 or initial reservation), the model does
+    not fit, or the device is in work mode. Under the queue that is a capacity
+    wait (the same execution waits for fresh capacity), never `None`. `None`
+    becomes "resolution requires backend reconciliation", which marks the call
+    uncertain and fences the resource until an operator recovers it (Obelisk,
+    4 Dec: a VLM auto-load refused for capacity fenced gpu-0 for 34 minutes).
+    Outside the queue it stays the HTTP 503 each branch already answered.
+    """
+    if isinstance(e, CapacityDeferred):
+        if queue_owned:
+            raise e
+        # Durable-manager mode must not make an accidental legacy
+        # resolver bypass admission or collapse a known refusal to None.
+        raise HTTPException(503, 'Memory reservation is waiting for capacity') from None
+    if isinstance(e, capacity.DeviceInUse):
+        if queue_owned:
+            # The manager's work-mode gate runs before pull/lease/load.
+            # Preserve this affirmative no-start verdict, not HTTP prose.
+            raise CapacityDeferred('work_mode') from None
+        raise _device_in_use_503(e)
+    if queue_owned:
+        # A fit refusal precedes provider mutation. A transport/load error
+        # is NOT safe to retry this way, so it is not in LOAD_REFUSALS.
+        raise CapacityDeferred('capacity_unavailable') from None
+    # Not a missing model — a capacity answer. Surface it, with the
+    # list of what does fit, instead of collapsing to "not pulled".
+    raise _capacity_503(e)
+
+
 async def _resolve_model(model_name: str, *, queue_owned: bool = False):
     """Find a managed model, or auto-load it. Never returns None for known models.
 
@@ -1550,19 +1650,20 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
 
     # Check already-loaded models (exact then partial match)
     matched_name = None
-    if model_name in mgr.models and mgr.models[model_name].backend != Backend.WHISPER:
+    if model_name in mgr.models and mgr.models[model_name].backend not in (Backend.WHISPER, Backend.EMBED):
         matched_name = model_name
     else:
         lower = model_name.lower()
         for name in mgr.models:
-            # A resident transcription model is skipped, not matched. It shares
-            # `mgr.models` so that leases, cooldown, status and shutdown cover
-            # it for free, which also puts it in reach of this substring scan —
-            # and a chat request for "whisper-large-v3-turbo", or for anything
-            # whose name is a substring of it, would be routed to a backend
-            # that has no chat route at all. Asserted by
-            # test_whisper_routing.py case [chat-cannot-reach-whisper].
-            if mgr.models[name].backend == Backend.WHISPER:
+            # A resident transcription or embedding model is skipped, not
+            # matched. It shares `mgr.models` so that leases, cooldown, status
+            # and shutdown cover it for free, which also puts it in reach of
+            # this substring scan — and a chat request for "whisper-large-v3-turbo"
+            # or "siglip-so400m-patch14-384", or anything whose name is a
+            # substring of it, would be routed to a backend that has no chat
+            # route at all. Asserted by test_whisper_routing.py case
+            # [chat-cannot-reach-whisper] and test_embed_routing.py case 2.
+            if mgr.models[name].backend in (Backend.WHISPER, Backend.EMBED):
                 continue
             if lower in name.lower():
                 matched_name = name
@@ -1600,6 +1701,9 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
         log.info(f"Auto-loading VLM (requested: {model_name})")
         try:
             return await local_call(mgr.load_vlm_model, model_name)
+        except LOAD_REFUSALS as e:
+            log.warning(f"VLM auto-load refused for {model_name}: {e}")
+            _load_refusal(e, queue_owned)
         except Exception as e:
             log.error(f"VLM auto-load failed for {model_name}: {e}")
             return None
@@ -1613,26 +1717,8 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
             try:
                 mm = await local_call(mgr.load_ollama_model, ollama_name)
                 return mm
-            except CapacityDeferred:
-                if queue_owned:
-                    raise
-                # Durable-manager mode must not make an accidental legacy
-                # resolver bypass admission or collapse a known refusal to None.
-                raise HTTPException(503, 'Memory reservation is waiting for capacity') from None
-            except capacity.DeviceInUse as e:
-                if queue_owned:
-                    # The manager's work-mode gate runs before pull/lease/load.
-                    # Preserve this affirmative no-start verdict, not HTTP prose.
-                    raise CapacityDeferred('work_mode') from None
-                raise _device_in_use_503(e)
-            except capacity.InsufficientCapacity as e:
-                if queue_owned:
-                    # The Ollama fit refusal precedes provider mutation. A
-                    # transport/load error below is NOT safe to retry this way.
-                    raise CapacityDeferred('capacity_unavailable') from None
-                # Not a missing model — a capacity answer. Surface it, with the
-                # list of what does fit, instead of collapsing to "not pulled".
-                raise _capacity_503(e)
+            except LOAD_REFUSALS as e:
+                _load_refusal(e, queue_owned)
             except Exception as e:
                 log.error(f"Auto-load failed for {ollama_name}: {e}")
                 return None
@@ -1644,12 +1730,8 @@ async def _resolve_model(model_name: str, *, queue_owned: bool = False):
             try:
                 mm = await local_call(mgr.load_llama_model, m["file"])
                 return mm
-            except capacity.DeviceInUse as e:
-                raise _device_in_use_503(e)
-            except capacity.InsufficientCapacity as e:
-                # Not a missing model — a capacity answer. Surface it, with the
-                # list of what does fit, instead of collapsing to "not pulled".
-                raise _capacity_503(e)
+            except LOAD_REFUSALS as e:
+                _load_refusal(e, queue_owned)
             except Exception as e:
                 log.error(f"Auto-load failed for {m['name']}: {e}")
                 return None
@@ -1975,6 +2057,19 @@ def _log_ollama_timings(model: str, chunk: dict, counted: Optional[int] = None):
         log.info(f"Ollama timings for {model}: " + "; ".join(bits))
 
 
+def _ollama_finish_reason(chunk: dict, has_tool_calls: bool) -> str:
+    """Preserve output-limit termination, including a partial tool call.
+
+    A length stop is not a complete answer. In particular, Hermes refuses to
+    checkpoint a truncated compaction summary only when this signal survives
+    the native-Ollama -> OpenAI translation. Keep the older missing-reason
+    fallback, but never overwrite an explicit length with stop/tool_calls.
+    """
+    if chunk.get("done_reason") == "length":
+        return "length"
+    return "tool_calls" if has_tool_calls else "stop"
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, http_request: Request = None):
     if inference_dispatcher is not None:
@@ -1998,7 +2093,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
         # content is populated correctly alongside thinking.
         # Convert OpenAI-format messages to Ollama native format.
         ollama_messages = _openai_messages_to_ollama(req.messages)
-        ollama_kwargs = {}
+        ollama_kwargs = _ollama_sampling_kwargs(req)
         if req.tools:
             ollama_kwargs["tools"] = req.tools
         # think:false — this is the documented #69 decision but was never wired
@@ -2015,13 +2110,6 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
         if problem:
             raise HTTPException(status_code=400, detail=problem)
         ollama_kwargs["think"] = ollama_think(req.reasoning_effort)
-        # Bound generation length: Ollama takes this under options.num_predict,
-        # not the OpenAI-style top-level max_tokens. Without this an unbounded
-        # generation can occupy the single inference slot for minutes and starve
-        # every other route (ticket #97).
-        if req.max_tokens is not None:
-            ollama_kwargs["options"] = {"num_predict": req.max_tokens}
-
         # Count the prompt, so the first-token deadline can scale to it (#904).
         # NOT a limit — nothing is refused here, unlike the pool's #837 gate.
         # The only consumer is the deadline, and an unknown count falls back to
@@ -2081,7 +2169,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
                             }) + "\n\n"
                         if chunk.get("done"):
                             _log_ollama_timings(mm.name, chunk, n_prompt)
-                            finish = "tool_calls" if saw_tool_calls else "stop"
+                            finish = _ollama_finish_reason(chunk, saw_tool_calls)
                             yield "data: " + json.dumps({
                                 "choices": [{"delta": {}, "finish_reason": finish}]
                             }) + "\n\n"
@@ -2227,7 +2315,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
             # iteration moves. This is why `_held_sync` is not used here.
             def _collect():
                 content, calls, counts = "", None, {}
-                saw_done = False
+                done_chunk = None
                 for chunk in mgr.ollama.chat(
                         mm.name, ollama_messages, service_owned=queue_owned, **ollama_kwargs):
                     if "message" in chunk:
@@ -2235,7 +2323,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
                         if chunk["message"].get("tool_calls"):
                             calls = chunk["message"]["tool_calls"]
                     if chunk.get("done"):
-                        saw_done = True
+                        done_chunk = chunk
                         _log_ollama_timings(mm.name, chunk, n_prompt)
                         counts = {
                             "prompt_tokens": chunk.get("prompt_eval_count", 0),
@@ -2243,16 +2331,15 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
                             "total_tokens": (chunk.get("prompt_eval_count", 0) +
                                              chunk.get("eval_count", 0)),
                         }
-                if not saw_done:
+                if done_chunk is None:
                     raise RuntimeError("Ollama chat ended without a terminal done frame")
-                return content, calls, counts
+                return content, calls, counts, _ollama_finish_reason(done_chunk, bool(calls))
 
-            full_content, tool_calls, usage = await _run_claimed(
+            full_content, tool_calls, usage, finish_reason = await _run_claimed(
                 mm.name, _collect)
             message = {"role": "assistant", "content": full_content}
             if tool_calls:
                 message["tool_calls"] = _fix_tool_calls(tool_calls)
-            finish_reason = "tool_calls" if tool_calls else "stop"
             return {
                 "choices": [{
                     "message": message,
@@ -2720,10 +2807,11 @@ async def _completions_direct(req: CompletionRequest, resolved=None, queue_owned
         })
 
     if mm.backend == Backend.OLLAMA:
+        sampling = _ollama_sampling_kwargs(req)
         if req.stream:
             def stream():
                 try:
-                    for chunk in mgr.ollama.generate(mm.name, req.prompt, service_owned=queue_owned):
+                    for chunk in mgr.ollama.generate(mm.name, req.prompt, service_owned=queue_owned, **sampling):
                         yield json.dumps(chunk) + "\n"
                 except OllamaBackendError as e:
                     if queue_owned:
@@ -2745,7 +2833,7 @@ async def _completions_direct(req: CompletionRequest, resolved=None, queue_owned
             # alone. Same bug, same fix, one route later.
             chunks = await _run_claimed(
                 mm.name,
-                lambda: list(mgr.ollama.generate(mm.name, req.prompt, service_owned=queue_owned)))
+                lambda: list(mgr.ollama.generate(mm.name, req.prompt, service_owned=queue_owned, **sampling)))
             if not chunks or not chunks[-1].get('done'):
                 raise RuntimeError("Ollama completion ended without a terminal done frame")
             return chunks[-1] if chunks else {}
@@ -2884,6 +2972,61 @@ def _as_verbose_json(result: dict, granularities: set[str]) -> dict:
 # Both the read and the claim happen here, on the loop, under the lock, so there
 # is no window between them. asyncio.Lock takes no loop at construction from 3.10
 # on, so a module-level one is safe.
+# Same rule as `_whisper_gate`, kept apart so the two name spaces cannot leak
+# into each other. The embedding route claims in_flight inside the gate, mirroring
+# the transcription route.
+_embed_gate = asyncio.Lock()
+
+
+async def _resolve_embed(model: str):
+    """The embedding model, loaded if it is not already resident.
+
+    Separate from `_resolve_model` on purpose, exactly like the transcription
+    resolver: neither a chat model nor a whisper model can serve an embedding.
+    """
+    match = match_embed_model(model)
+    if match is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unknown_embedding_model",
+                "message": f"{model!r} is not an embedding model on this box",
+                "available": sorted(EMBED_MODELS),
+            },
+        )
+    model_id = match[0]
+    try:
+        # In a thread: the load spawns a process and polls it for up to
+        # EMBED_STARTUP_TIMEOUT seconds.
+        return await asyncio.to_thread(mgr.load_embed_model, model_id)
+    except capacity.DeviceInUse as e:
+        raise _device_in_use_503(e)
+    except capacity.InsufficientCapacity as e:
+        raise _capacity_503(e)
+    except EmbedBusy as e:
+        log.info(f"Refusing a swap to {model_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "embed_busy",
+                "message": str(e),
+                "resident": next(
+                    (n for n, mm in mgr.models.items()
+                     if mm.backend == Backend.EMBED),
+                    None,
+                ),
+                "retry_after_s": 30,
+            },
+            headers={"Retry-After": "30"},
+        )
+    except RuntimeError as e:
+        log.error(f"embed load failed for {model_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+
+
 _whisper_gate = asyncio.Lock()
 
 
@@ -3129,6 +3272,277 @@ async def create_transcription(
             log.warning(f"could not remove {spooled}: {e}")
 
     return _format_transcription_result(mm,result,fmt,granularities)
+
+
+# -- Embeddings --
+#
+# POST /v1/embeddings. The shape is OpenAI's, because that is the shape a
+# client already written against it expects, and so the text and image inputs
+# sit in ONE array as one caller asks for them.
+#
+# Two input kinds, both through the same encoder, both in caller order:
+#
+#   {"model": "siglip-so400m-patch14-384",
+#    "input": [
+#      {"file_id": 42},          # a plane file, read with the caller's bearer
+#      {"text": "a sentence"}     # text
+#    ]}
+#
+# `file_id` reads through /api/v1/files/<id>/raw with the CALLER's bearer, the
+# same call the coordinator makes with its own owner credential. The gateway
+# never sees the file's bytes before the caller's token has been verified —
+# an unauthenticated request is refused by the middleware before this route
+# is reached — so there is nothing to re-check here, and the route deliberately
+# forwards the header verbatim.
+
+@app.post("/v1/embeddings")
+async def embeddings(req: EmbeddingRequest, http_request: Request = None):
+    """OpenAI-shaped embeddings. One vector per input, in input order."""
+    file_inputs = [i for i in req.input if isinstance(i, dict) and "file_id" in i]
+    text_inputs = [i for i in req.input if isinstance(i, dict) and "text" in i]
+
+    # A plain string is accepted as a text input — OpenAI's own shape — rather
+    # than refusing it and making every existing client fix its body.
+    for i in req.input:
+        if isinstance(i, str):
+            text_inputs.append({"text": i})
+    text_inputs = [i for i in text_inputs if "text" in i]
+
+    if not file_inputs and not text_inputs:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "empty_input",
+                "message": "input must name at least one file_id or text",
+            },
+        )
+
+    if len(req.input) > EMBED_MAX_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "batch_too_large",
+                "message": f"input asks for {len(req.input)} embeddings; max is {EMBED_MAX_BATCH}",
+                "limit": EMBED_MAX_BATCH,
+            },
+        )
+
+    # Read the inputs FIRST, before any lease. A file the caller cannot read
+    # must answer 4xx before a 3.7 GB model boot — the load is the expensive
+    # step, and it is the one a bad request must not cost.
+    spooled: list[Path] = []
+    try:
+        raw_paths, raw_texts = await _read_embed_inputs(req.input, http_request, spooled)
+    except HTTPException:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "input_unreadable", "message": str(e)},
+        )
+
+    # Now the model, inside the gate, with in_flight held for the length of
+    # the call — the same rule the transcription route follows. A load failure
+    # is also a spool failure: an unreadable file is gone by now, and a load
+    # that raises must not leave a 3.7 GB spool behind. The `finally` below
+    # unlinks on every path.
+    try:
+        async with _embed_gate:
+            mm = await _resolve_embed(req.model)
+            mm.in_flight += 1
+    except HTTPException:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+    try:
+        result = await mgr.embed.embed(
+            paths=[str(p) for p in raw_paths], texts=raw_texts
+        )
+    except EmbedUnavailable as e:
+        log.error(f"embed child unreachable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "embed_unavailable", "message": str(e)},
+        )
+    except EmbedFailed as e:
+        if e.status in (400, 404, 422):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "undecodable_input", "message": str(e)},
+            )
+        log.error(f"embed child failed ({e.status}): {e}")
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "embed_failed", "message": str(e)},
+        )
+    finally:
+        mm.in_flight -= 1
+        mm.last_used = time.time()
+        for p in spooled:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    # Re-assemble in the CALLER's order, not the child's. The child returns
+    # `paths` and `texts` as two arrays and nothing links them to the input
+    # entries — that is exactly the order-preservation the shape promises, so
+    # it is the gateway's job to join them back up.
+    data = []
+    path_iter = iter(result.get("paths") or [])
+    text_iter = iter(result.get("texts") or [])
+    for item in req.input:
+        if isinstance(item, str):
+            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
+        elif "file_id" in item:
+            data.append({"object": "embedding", "index": len(data), "embedding": next(path_iter)})
+        elif "text" in item:
+            data.append({"object": "embedding", "index": len(data), "embedding": next(text_iter)})
+
+    return {
+        "object": "list",
+        "model": mm.name,
+        "data": data,
+        "usage": {"prompt_tokens": sum(len(str(i)) for i in req.input), "total_tokens": sum(len(str(i)) for i in req.input)},
+    }
+
+
+async def _read_embed_inputs(inputs, http_request, spooled):
+    """Fetch each plane file with the caller's bearer; spool it; return its path.
+
+    Every file is spooled here, NOT in the child: the child reads a path it was
+    given and no body, so the caller's bearer and the spool are both gateway-
+    side. A file that cannot be read is a 4xx before the model is loaded —
+    an unreadable file must not cost a 3.7 GB model boot.
+    """
+    raw_paths, raw_texts = [], []
+    # The bearer is needed only for plane files. A text-only request never
+    # touches the plane, so it must not ask for one — the middleware has
+    # already verified the token when auth is enabled.
+    needs_file = any(isinstance(i, dict) and "file_id" in i for i in inputs)
+    auth = http_request.headers.get("Authorization") if http_request else None
+    if needs_file and not auth:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "missing_bearer", "message": "no Authorization header"},
+        )
+
+    config.EMBED_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+    for item in inputs:
+        if isinstance(item, str):
+            raw_texts.append(item)
+            continue
+        if "text" in item:
+            raw_texts.append(item["text"])
+            continue
+        if "file_id" not in item:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "bad_input_entry", "message": "input entries must be a string, {text: ...} or {file_id: ...}"},
+            )
+        file_id = item["file_id"]
+        if type(file_id) is not int or file_id < 1:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "bad_file_id", "message": "file_id must be a positive integer"},
+            )
+        raw = await _fetch_file_raw(file_id, auth)
+        try:
+            fd, tmp = tempfile.mkstemp(dir=config.EMBED_SPOOL_DIR, suffix=".bin")
+        except OSError:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "spool_failed", "message": "could not spool the file"},
+            )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(raw)
+        except BaseException:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "spool_failed", "message": "could not spool the file"},
+            )
+        raw_paths.append(Path(tmp))
+        spooled.append(Path(tmp))
+    return raw_paths, raw_texts
+
+
+async def _fetch_file_raw(file_id, auth):
+    """Read one plane file with the caller's bearer.
+
+    Exactly the coordinator's read, minus the owner check (this is a caller's
+    own file, and the middleware has already verified the token): GET
+    /api/v1/files/<id>/raw. Bounded, like every plane read here.
+    """
+    url = f"{config.SC_BASE}/files/{file_id}/raw"
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            async with client.stream(
+                "GET", url, headers={"Authorization": auth, "Accept": "application/json"}
+            ) as resp:
+                if resp.status_code != 200:
+                    if resp.status_code in (401, 403):
+                        raise HTTPException(
+                            status_code=403,
+                            detail={"error": "file_not_readable", "message": "the caller did not have access to this file"},
+                        )
+                    if resp.status_code == 404:
+                        raise HTTPException(
+                            status_code=404,
+                            detail={"error": "file_not_found", "message": "no such plane file"},
+                        )
+                    raise HTTPException(
+                        status_code=502,
+                        detail={"error": "file_read_failed", "message": f"plane returned {resp.status_code}"},
+                    )
+                raw = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(raw) + len(chunk) > 32 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413,
+                            detail={"error": "file_too_large", "message": "file exceeds 32MB"},
+                        )
+                    raw.extend(chunk)
+                return bytes(raw)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "file_read_unavailable", "message": str(e)},
+        )
+
 
 
 def _format_transcription_result(mm, result, fmt, granularities):

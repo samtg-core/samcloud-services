@@ -131,6 +131,14 @@ This is transparent to consumers. See ticket #69 for details.
 
 ## Configuration
 
+A provider can assign an exact model tag to a second local Ollama daemon by setting
+`OLLAMA_MODEL_BACKENDS='{"inkling-2-mini:26b-a5b":"http://127.0.0.1:11435"}'`.
+Other tags use `OLLAMA_BASE`. Run each daemon with its own listener and model store.
+Discovery, metadata, loading, generation and unloading follow the assignment.
+The gateway checks every backend when reading residency and reports an inventory error
+if a model is running on a daemon other than its assigned one. Resource admission and
+grant scheduling still use the provider's existing queue configuration.
+
 See [root README](../README.md#configuration) for environment variables and tuning constants.
 
 ## Testing
@@ -174,3 +182,19 @@ and reason, with a revision once observed. For example, Inkling can report
 reports `available / cold_fit`. The legacy `resource_queue.capacity` field
 contains the last published observation on the resource. A fit observation
 describes sampled capacity. The caller’s execution record gives its queue state.
+
+### Concurrent chat with independent reservations
+
+Set `"capacity_parallel": true` in the shared queue's `stint_policy` to admit chat
+on any configured model with a confirmed reservation and an independent Ollama
+worker. There is no fixed model count. The legacy two-model `parallel_models`
+option remains supported for existing configurations.
+
+Each call keeps its own grant and execution ID. Residency uses the existing
+process-lifetime claim. A cold Ollama worker must have an explicit route and an
+active, independently verified initial reservation before it can join. The
+head waiter must pass the capacity checks against
+each running worker. An incompatible head waits in place. Unknown ownership,
+a service handoff, and uncertain compute prevent new parallel admission.
+Additional work-session grants yield their scheduling preference when their
+call ends. Recovery tracks interrupted executions by their original IDs.

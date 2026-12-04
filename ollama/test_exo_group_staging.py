@@ -9,7 +9,10 @@ import unittest
 from uuid import UUID
 
 from . import test_exo_group_plan as fixtures
-from .exo_groups.staging import StagingVerifier
+import httpx
+
+from .exo_groups.host_http import HostControlClient, HostEndpoint
+from .exo_groups.staging import StagingVerifier, HostFileGatewayUnavailable
 from .exo_groups.staging_files import collect_host
 from .exo_groups.plan import BindingRefused, GroupPlan
 from .exo_groups.prepare import canonical, digest
@@ -93,6 +96,65 @@ class StagingControls(unittest.IsolatedAsyncioTestCase):
         await self.verifier.verify(self.plan, self.manifest)
         self.assertTrue(all(item['model']['hashed_bytes'] == item['runtime']['hashed_bytes'] == 0
                             for item in self.reports))
+
+    async def test_files_gateway_errors_defer_only_when_other_reports_validate(self):
+        original = self.verifier.reader
+        missing = self.verifier.policies[0]
+        endpoint = HostEndpoint(missing.rank, missing.resource_id, missing.uid,
+                                'https://host.example', 'a' * 64, 'b' * 64)
+        status = 502
+        def report(request):
+            if status is None:
+                raise httpx.ConnectError('connection unavailable', request=request)
+            return httpx.Response(status)
+
+        client = HostControlClient(endpoint, lambda: 'Bearer fixture',
+            transport=httpx.MockTransport(report))
+        self.addAsyncCleanup(client.close)
+        async def reader(host, previous):
+            if host == missing:
+                return await client.files(host, previous)
+            return await original(host, previous)
+        self.verifier.reader = reader
+        for status in (None, 502, 504, 403, 200):
+            with self.subTest(status=status), self.assertRaises(BindingRefused) as failure:
+                await self.verifier.verify(self.plan, self.manifest)
+            self.assertEqual(isinstance(failure.exception, HostFileGatewayUnavailable),
+                             status in (None, 502, 504))
+        status = 502
+        self.local = False
+        with self.assertRaises(BindingRefused) as failure:
+            await self.verifier.verify(self.plan, self.manifest)
+        self.assertNotIsInstance(failure.exception, HostFileGatewayUnavailable)
+        self.assertFalse(self.verifier.previous)
+
+    async def test_saved_proof_and_hash_cache_detach_from_reader_owned_reports(self):
+        proof = await self.verifier.verify(self.plan, self.manifest)
+        by_rank = {report['rank']: report for report in self.reports}
+        ordered = [by_rank[rank] for rank, _ in proof.hosts]
+        self.assertEqual(proof.observations_json.encode(), canonical(ordered))
+        by_rank['wafer']['model']['files'].clear()
+        self.assertTrue(self.verifier.previous['wafer']['model']['files'])
+        proof.check(self.plan)
+
+    async def test_rejected_runtime_report_identifies_rank_and_keeps_previous_proof(self):
+        await self.verifier.verify(self.plan, self.manifest)
+        previous = self.verifier.previous
+        reader = self.verifier.reader
+
+        async def incorrect_runtime(host, prior):
+            report = await reader(host, prior)
+            if host.rank == 'wafer':
+                report['runtime']['filesystem']['free_bytes'] = -1
+            return report
+
+        self.verifier.reader = incorrect_runtime
+        with self.assertLogs('ollama.exo_groups.staging', 'WARNING') as captured:
+            with self.assertRaises(BindingRefused):
+                await self.verifier.verify(self.plan, self.manifest)
+        self.assertEqual([record.getMessage() for record in captured.records],
+            ['EXO staging verification failed rank=wafer phase=runtime_files'])
+        self.assertIs(self.verifier.previous, previous)
 
     async def test_model_or_runtime_byte_change_withdraws_verified_staging(self):
         await self.verifier.verify(self.plan, self.manifest)

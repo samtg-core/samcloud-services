@@ -192,6 +192,19 @@ Normal full-turn preflight is tested both immediately and after a queued wait.
 The native gateway's row writer/adoption helpers are also exercised: its
 pre-acknowledged input keeps the accepted row address through preflight, so it
 uses held-row identity rather than inventing an unpersisted compaction source.
+
+After the stock compressor returns, the engine hands an unfinished request back
+as work in progress (`keep_request_in_progress`). Without this step, if the
+compacted window had no real user row, the conversation loop re-inserted a bare
+copy of the last human message as the newest message. The summary prefix calls
+that message "the single source of truth for what to do right now", so the seat
+started its request over after every compaction. The engine now puts the request
+on the summary carrier after its end marker, under Hermes's own
+`[STILL IN PROGRESS …]` header and a note that the summary is the seat's own
+progress. That is the stock merged-replay layout, so the loop sees the request
+present and inserts nothing. A request that was answered or never started, or a
+newer message after the summary, is left as stock leaves it. Tests:
+`ollama/test_hermes_queue_context_continues.py`, run with the seat's Hermes.
 These helper/full-agent tests are not a JSON-RPC process-crash qualification.
 
 Private snapshots live under the owning profile's
