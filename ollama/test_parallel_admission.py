@@ -151,6 +151,23 @@ class CapacityAdmission(unittest.TestCase):
         self.assertEqual(self.journal.execution(first, 'seat')['state'], 'running')
         self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
 
+    def test_tool_continuation_with_idle_peer_after_ordinary_stop(self):
+        a, first = self.enqueue('a', 'primary')
+        self.dispatch()
+        b, second = self.enqueue('b', 'secondary')
+        self.dispatch()
+        _, waiting = self.enqueue('a', 'earlier-a-waiter')
+        self.journal.finish(first, {'choices': [{'finish_reason': 'stop'}]})
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.journal.enqueue(a, 'seat', 'next-turn', {'operation': 'chat'})
+        follow = self.journal.enqueue(b, 'seat', 'tool-result', {'operation': 'chat'})
+        self.assertIsNone(self.dispatch(None))
+        item = self.dispatch()
+        self.assertIsNotNone(item)
+        self.assertEqual(item['execution']['id'], follow['id'])
+        self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
+        self.assertEqual(self.journal.get(a, 'seat')['state'], 'granted')
+
     def test_registry_head_stops_new_lane_during_tool_wait(self):
         a, first = self.enqueue('a', 'held')
         self.dispatch()

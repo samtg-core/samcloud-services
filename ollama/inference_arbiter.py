@@ -933,15 +933,16 @@ class Arbiter:
             reason = 'head_wait'
         return reason
 
-    def _held_tool_call(self, owner):
-        """The last dispatched chat still owns its turn while local tools run."""
+    def _idle_completed_call(self, owner):
         if owner['state'] != 'granted' or owner['lifetime'] != 'work_session' or owner['active_execution']:
             return None
         last = self.db.execute("SELECT id,state FROM executions WHERE grant_id=? "
                                "AND state!='queued' ORDER BY rowid DESC LIMIT 1", (owner['id'],)).fetchone()
-        if last and last['state'] == 'complete' and self._ended_with_tool_calls(last['id']):
-            return last['id']
-        return None
+        return last['id'] if last and last['state'] == 'complete' else None
+
+    def _held_tool_call(self, owner):
+        last = self._idle_completed_call(owner)
+        return last if last and self._ended_with_tool_calls(last) else None
 
     def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
         policy = self.stint_policy
@@ -981,7 +982,10 @@ class Arbiter:
             return None
         executions = [owner['active_execution'] for owner in owners]
         if policy.capacity_parallel:
-            executions = [call or self._held_tool_call(owner) for owner, call in zip(owners, executions)]
+            # A turn already holding a second lane can resume even if its
+            # peer finished normally and is awaiting its lifecycle signal.
+            idle_call = self._idle_completed_call if continuation is not None else self._held_tool_call
+            executions = [call or idle_call(owner) for owner, call in zip(owners, executions)]
         if not all(executions):
             return None
         placeholders = ','.join('?' for _ in executions)
