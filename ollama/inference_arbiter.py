@@ -989,10 +989,19 @@ class Arbiter:
         if not all(executions):
             return None
         placeholders = ','.join('?' for _ in executions)
-        rows = self.db.execute(f"""SELECT json_extract(e.request, '$.operation') AS operation FROM executions e WHERE
-            (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
-            (SELECT 1 FROM dependency_continuations h WHERE h.execution_id=e.id AND h.phase!='closed')""",
-            (*executions, head['id'])).fetchall()
+        # An active execution-scoped child can use its parked parent's offering
+        # and FIFO position. A different offering still requires a handoff.
+        rows = self.db.execute(f"""SELECT json_extract(e.request, '$.operation') AS operation
+            FROM executions e JOIN grants g ON g.id=e.grant_id
+            WHERE (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued'))
+            AND NOT EXISTS (
+                SELECT 1 FROM dependency_continuations h LEFT JOIN grants p ON p.id=h.parent_grant_id
+                WHERE h.execution_id=e.id AND h.phase!='closed' AND NOT (
+                    ? AND h.phase='active' AND g.lifetime='execution' AND p.state IS 'queued'
+                    AND p.handoff_reason IS 'dependency_wait' AND p.model=g.model
+                    AND p.resource=g.resource AND p.owner=g.owner
+                    AND g.queue_order=h.parent_queue_order))""",
+            (*executions, head['id'], policy.capacity_parallel)).fetchall()
         if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
         if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):

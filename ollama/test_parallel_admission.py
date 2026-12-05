@@ -192,6 +192,42 @@ class CapacityAdmission(unittest.TestCase):
         self.journal.yield_by_key('seat', 'b-turn', 'call', terminal_turn=True)
         self.assertEqual(self.dispatch()['execution']['id'], waiting)
 
+    def test_same_offering_child_can_run_beside_held_peer(self):
+        parent, first = self.enqueue('a', 'parent')
+        peer, other = self.enqueue('b', 'peer')
+        _, waiting = self.enqueue('a', 'waiter')
+        self.dispatch()
+        self.dispatch()
+        tools = {'choices': [{'finish_reason': 'tool_calls'}]}
+        self.journal.finish(first, tools)
+        self.journal.finish(other, tools)
+        child = self.journal.submit('seat', 'child', 'gpu-0', 'a', lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'seat', 'child-call', {'operation':'chat'},
+                                    yield_grant_keys=('parent',))
+        self.assertIsNone(self.dispatch(None))
+        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.assertEqual(self.journal.get(peer, 'seat')['state'], 'granted')
+        self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
+        follow = self.journal.enqueue(peer, 'seat', 'peer-follow', {'operation':'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.journal.finish(call['id'], {'answer':'done'})
+        self.assertEqual(self.journal.get(child['id'], 'seat')['state'], 'released')
+        self.assertEqual(self.journal.get(parent, 'seat')['handoff_reason'], 'dependency_return')
+
+    def test_different_offering_child_waits_for_peer_handoff(self):
+        _, first = self.enqueue('a', 'parent')
+        peer, other = self.enqueue('b', 'peer')
+        self.dispatch()
+        self.dispatch()
+        for call in (first, other):
+            self.journal.finish(call, {'choices': [{'finish_reason': 'tool_calls'}]})
+        child = self.journal.submit('seat', 'child', 'gpu-0', 'vision', lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'seat', 'vision', {'operation':'chat'},
+                                    yield_grant_keys=('parent',))
+        self.assertIsNone(self.dispatch())
+        self.journal.request_release(peer, 'seat')
+        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+
     def test_two_tool_dependencies_keep_each_parents_original_place(self):
         a, ax = self.enqueue('a', 'first')
         b, bx = self.enqueue('b', 'second')
