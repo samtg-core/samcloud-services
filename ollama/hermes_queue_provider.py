@@ -10,7 +10,7 @@ import threading
 
 from .hermes_queue_identity import HeldSource, HostBindings, UnpersistedSource
 from .inference_sdk import QueuedClient
-from .inference_identity import LocalSourceRefused
+from .inference_identity import CallContentChanged, LocalSourceRefused
 
 MAIN_PROFILES = frozenset(('samcloud-queue', 'samcloud-queue-stint'))
 
@@ -135,12 +135,16 @@ def _classify_local_source_error(error, **kwargs):
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, LocalSourceRefused):
+            code, detail = (('queue_call_content_changed',
+                             'This durable call already holds different request content; '
+                             'no new inference was submitted.')
+                            if isinstance(cause, CallContentChanged) else
+                            ('queue_source_unbound',
+                             'No exact owning durable source is bound; no new inference was submitted.'))
             return {'reason': 'format_error', 'retryable': False,
                     'should_fallback': False, 'should_compress': False,
                     'should_rotate_credential': False,
-                    'error_context': {'origin': 'local_queue_adapter',
-                        'code': 'queue_source_unbound',
-                        'detail': 'No exact owning durable source is bound; no new inference was submitted.'}}
+                    'error_context': {'origin': 'local_queue_adapter', 'code': code, 'detail': detail}}
         cause = cause.__cause__ or cause.__context__
     return None
 
