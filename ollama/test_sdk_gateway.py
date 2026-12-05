@@ -169,6 +169,44 @@ class SDKGateway(unittest.IsolatedAsyncioTestCase):
                 waiting.cancel()
                 await asyncio.gather(waiting, return_exceptions=True)
 
+    async def test_failed_native_turn_after_a_tool_releases_earlier_waiter(self):
+        from types import SimpleNamespace
+        from .hermes_queue_gateway import observe_turn
+        from .hermes_queue_identity import HostBindings
+        from .inference_consumer import DurableConsumer
+        from .inference_events import relay_once
+        self.reopen_service(stint_policy=StintPolicy())
+        self.backend.gate.set()
+        original = self.backend.answer
+        self.backend.answer = lambda: {**original(), 'message': {'content': '', 'tool_calls': [
+            {'id': 'tool', 'type': 'function', 'function': {'name': 'terminal', 'arguments': {}}}]}}
+        host = HostBindings(Path(self.temp.name)/'identity.sqlite', 'own-profile')
+        host.pre_api_request(session_id='native', turn_id='native-turn',
+            conversation_history=[{'role': 'user', '_row_id': 1}])
+        main = self.client('creative', key_provider=host.main_stint_keys, require_stint_policy=True)
+        args = self.args('creative')
+        args.pop('extra_headers')
+        await main.create(**args)
+        peer = self.client('assistant')
+        waiting = asyncio.create_task(peer.create(**self.args('assistant')))
+        try:
+            await self.wait_for(lambda: len(self.accepted_submissions)==2)
+            self.assertEqual(self.backend.entered, ['creative'])
+            agent = SimpleNamespace(session_id='native', _relay_pending_turn_id='native-turn',
+                                    _current_turn_id='native-turn', provider='samcloud-queue-stint')
+            failed = {'failed': True, 'completed': False}
+            observed = observe_turn(lambda agent: failed, host.confirm_terminal_turn)
+            self.assertIs(observed(agent), failed)
+            async with self.http('creative') as http:
+                self.assertEqual(await relay_once(DurableConsumer(http), host), 1)
+            await asyncio.wait_for(waiting, 2)
+            self.assertEqual(self.backend.entered, ['creative', 'assistant'])
+            self.assertEqual(host.pending_events(), [])
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
     async def test_provider_usage_survives_queue_capture_and_sdk_stream(self):
         self.backend.gate.set()
         answer = self.backend.answer

@@ -83,6 +83,13 @@ class IdentityStore:
             CREATE TABLE IF NOT EXISTS native_turn_end (
                 scope TEXT NOT NULL, turn_id TEXT NOT NULL,
                 PRIMARY KEY(scope,turn_id));
+            CREATE TABLE IF NOT EXISTS confirmed_terminal_turn (
+                scope TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY(scope,turn_id));
+            CREATE TABLE IF NOT EXISTS terminal_outbox (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL,
+                grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('pending','accepted','stale')),
+                UNIQUE(scope,turn_id,grant_key,call_key));
             CREATE TABLE IF NOT EXISTS accepted_native_call (
                 scope TEXT NOT NULL, turn_id TEXT NOT NULL,
                 grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
@@ -253,7 +260,10 @@ class IdentityStore:
             self.db.execute('INSERT INTO turn_call VALUES(?,?,?,?) '
                 'ON CONFLICT(scope,turn_id,grant_key) DO UPDATE SET call_key=excluded.call_key',
                 (scope, turn_id, keys.grant_key, keys.call_key))
-            if self.db.execute('SELECT 1 FROM native_turn_end WHERE scope=? AND turn_id=?',
+            if self.db.execute('SELECT 1 FROM confirmed_terminal_turn WHERE scope=? AND turn_id=?',
+                               (scope, turn_id)).fetchone():
+                self._queue_terminal(scope, turn_id, keys.grant_key, keys.call_key)
+            elif self.db.execute('SELECT 1 FROM native_turn_end WHERE scope=? AND turn_id=?',
                                (scope,turn_id)).fetchone():
                 # A late intake cannot rewrite an already relayed event. Give it
                 # a new fenced event; a subsequent real call makes it stale safely.
@@ -343,19 +353,46 @@ class IdentityStore:
             self.db.execute('ROLLBACK')
             raise
 
+    def _queue_terminal(self, scope, turn_id, grant, call):
+        # Older holders share this database. Only a terminal-aware relay may acknowledge this receipt.
+        self.db.execute("INSERT OR IGNORE INTO terminal_outbox "
+                        "(id,scope,turn_id,grant_key,call_key,state) VALUES(?,?,?,?,?,'pending')",
+                        (uuid.uuid4().hex, scope, turn_id, grant, call))
+
+    def confirm_terminal_turn(self, scope, turn_id):
+        """Persist the native terminal receipt even if call acceptance arrives later."""
+        required(scope)
+        required(turn_id)
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            self.db.execute('INSERT OR IGNORE INTO confirmed_terminal_turn VALUES(?,?)', (scope, turn_id))
+            for grant, call in self.db.execute(
+                    'SELECT grant_key,call_key FROM turn_call WHERE scope=? AND turn_id=?', (scope, turn_id)):
+                self._queue_terminal(scope, turn_id, grant, call)
+            self.db.execute('COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+
     def pending_events(self, limit=32, *, after=0):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('bounded event page required')
         if type(after) is not int or after < 0:
             raise ValueError('valid event cursor required')
-        return [dict(zip(('cursor','id','grant_key','expected_call_key'), row)) for row in self.db.execute(
-            "SELECT rowid,id,grant_key,call_key FROM lifecycle_outbox WHERE state='pending' AND rowid>? ORDER BY rowid LIMIT ?",
-            (after, limit))]
+        # Merge both append-only streams into one stable cursor space (even/odd).
+        rows = self.db.execute(
+            "SELECT rowid*2 AS cursor,id,grant_key,call_key,0 FROM lifecycle_outbox "
+            "WHERE state='pending' AND rowid>? "
+            "UNION ALL SELECT rowid*2+1 AS cursor,id,grant_key,call_key,1 FROM terminal_outbox "
+            "WHERE state='pending' AND rowid>? ORDER BY cursor LIMIT ?", (after//2, (after-1)//2, limit))
+        return [dict(cursor=cursor, id=ident, grant_key=grant, expected_call_key=call,
+                     terminal_turn=bool(terminal)) for cursor,ident,grant,call,terminal in rows]
 
     def acknowledge_event(self, event, verdict):
         if verdict not in ('accepted', 'stale'):
             raise ValueError('explicit lifecycle acknowledgement required')
-        self.db.execute("UPDATE lifecycle_outbox SET state=? WHERE id=? AND grant_key=? "
+        table = 'terminal_outbox' if event.get('terminal_turn') else 'lifecycle_outbox'
+        self.db.execute(f"UPDATE {table} SET state=? WHERE id=? AND grant_key=? "
                         "AND call_key=? AND state='pending'", (verdict, event['id'],
                         event['grant_key'], event['expected_call_key']))
 
