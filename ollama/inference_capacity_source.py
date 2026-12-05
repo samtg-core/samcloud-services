@@ -375,20 +375,31 @@ class ManagerCapacitySource:
         running = self.native_leases.get((resource, first))
         staged = self.native_leases.get((resource, second))
         if (self.paused or incumbent is None or candidate is None or not running or not staged
-                or self.last_model.get((resource, first), {}).get('reason') != 'native_worker_active'
                 or self.permitted_model(resource, second) is not True):
             return False
         lease, expiry, execution = running
         next_lease, next_expiry, next_execution = staged
         worker = incumbent.worker
-        return (expiry > time.time() and next_expiry > time.time() and lease != next_lease
-                and execution is not None and next_execution is None
-                and incumbent.active.get(execution) == (lease, worker.binding)
-                and worker.execution == execution and worker.process is not None
+        reason = self.last_model.get((resource, first), {}).get('reason')
+        if reason == 'native_worker_active':
+            owns = (execution is not None and incumbent.active.get(execution) == (lease, worker.binding)
+                    and worker.execution == execution)
+        elif reason == 'native_worker_resident':
+            resident = incumbent.resident
+            owns = (execution is None and not incumbent.active and resident is not None
+                    and resident.lease == lease and resident.binding is worker.binding
+                    and resident.execution == worker.execution and incumbent.resident_ready()
+                    and self.permitted_model(resource, first) is True)
+        else:
+            return False
+        next_resident = getattr(candidate, 'resident', None)
+        return (owns and expiry > time.time() and next_expiry > time.time() and lease != next_lease
+                and next_execution is None and worker.process is not None
                 and worker.process.returncode is None and not candidate.active
                 and (candidate.worker.execution is None
-                     or (getattr(candidate, 'resident', None) is not None
-                         and candidate.worker.execution == candidate.resident.execution))
+                     or (next_resident is not None and next_resident.lease == next_lease
+                         and next_resident.binding is candidate.worker.binding
+                         and candidate.worker.execution == next_resident.execution))
                 and worker.binding.port != candidate.worker.binding.port)
 
     def permitted_pair(self, resource, first, second):

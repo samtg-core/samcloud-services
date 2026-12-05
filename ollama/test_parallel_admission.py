@@ -124,6 +124,33 @@ class CapacityAdmission(unittest.TestCase):
     enqueue = ParallelAdmission.enqueue
     dispatch = ParallelAdmission.dispatch
 
+    def test_tool_wait_on_primary_allows_independent_ready_lane(self):
+        a, first = self.enqueue('a', 'a-turn')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        _, same_lane = self.enqueue('a', 'waiting-for-a')
+        _, independent = self.enqueue('b', 'b-turn')
+        self.assertIsNone(self.dispatch(None))
+        item = self.dispatch()
+        self.assertIsNotNone(item)
+        self.assertEqual(item['execution']['id'], independent)
+        self.assertEqual(self.journal.get(a, 'seat')['state'], 'granted')
+        self.assertEqual(self.journal.execution(same_lane, 'seat')['state'], 'queued')
+
+    def test_second_lane_keeps_turn_and_runs_continuation_past_same_lane_waiter(self):
+        _, first = self.enqueue('a', 'a-turn')
+        self.dispatch()
+        b, second = self.enqueue('b', 'b-turn')
+        self.dispatch()
+        _, waiting = self.enqueue('b', 'waiting-for-b')
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.assertEqual(self.journal.get(b, 'seat')['state'], 'granted')
+        self.assertIsNone(self.dispatch())
+        follow = self.journal.enqueue(b, 'seat', 'follow', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.assertEqual(self.journal.execution(first, 'seat')['state'], 'running')
+        self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
+
     def test_admits_three_then_refills_without_the_original_primary(self):
         a, ax = self.enqueue('a')
         _, bx = self.enqueue('b')
@@ -289,6 +316,20 @@ class PairCapacityEvidence(unittest.TestCase):
         self.assertFalse(allowed())
         candidate.worker.binding.port = 18962
         process.returncode = 0
+        self.assertFalse(allowed())
+
+        # The owner may now be between calls on that same lease and worker.
+        process.returncode = None
+        incumbent.active.clear()
+        incumbent.resident = SimpleNamespace(lease='lease-1', binding=binding, execution='exec-1')
+        incumbent.resident_ready = lambda: True
+        source.last_model[first] = {'reason': 'native_worker_resident'}
+        source.native_leases[first] = ('lease-1', expiry, None)
+        self.assertTrue(allowed())
+        incumbent.resident.lease = 'replaced'
+        self.assertFalse(allowed())
+        incumbent.resident.lease = 'lease-1'
+        incumbent.resident_ready = lambda: False
         self.assertFalse(allowed())
 
     def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
