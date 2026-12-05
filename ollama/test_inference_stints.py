@@ -189,6 +189,25 @@ class StintJournal(unittest.TestCase):
         self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], first['id'])
         self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
 
+    def test_confirmed_terminal_event_after_tool_response_dispatches_waiter(self):
+        first, _ = self.queued()
+        peer, _ = self.queued('assistant')
+        self.finish_with(stream_finish='tool_calls')
+        self.a.yield_by_key('creative', first['client_key'], 'one')
+        self.assertIsNone(self.a.dispatch_next('gpu'))
+        self.a.yield_by_key('creative', first['client_key'], 'one', terminal_turn=True)
+        self.assertEqual(self.a.dispatch_next('gpu')['grant']['id'], peer['id'])
+
+    def test_old_terminal_event_cannot_yield_next_call(self):
+        from .inference_arbiter import LifecycleStale
+        first, _ = self.queued()
+        self.finish_with(stream_finish='tool_calls')
+        self.a.enqueue(first['id'], 'creative', 'two', {})
+        self.finish_with(stream_finish='tool_calls')
+        with self.assertRaises(LifecycleStale):
+            self.a.yield_by_key('creative', first['client_key'], 'one', terminal_turn=True)
+        self.assertEqual(self.a.get(first['id'], 'creative')['state'], 'granted')
+
     def test_mid_turn_wait_parks_the_turn_for_services_not_for_other_turns(self):
         first, _ = self.queued()
         self.queued('assistant')

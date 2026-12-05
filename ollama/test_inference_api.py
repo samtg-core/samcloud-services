@@ -82,12 +82,12 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         from .inference_arbiter import StintPolicy
         before = await self.client.get('/v1/inference/capabilities')
         self.assertEqual(before.json()['stints'], {'version': 1, 'enabled': False, 'dependency_yield': True,
-            'lifecycle_yield': True,
+            'lifecycle_yield': True, 'terminal_turn_yield': True,
             'idle_grace_seconds': None, 'fairness_seconds': None})
         self.s.journal.stint_policy = StintPolicy(300, 900)
         after = await self.client.get('/v1/inference/capabilities')
         self.assertEqual(after.json()['stints'], {'version': 1, 'enabled': True, 'dependency_yield': True,
-            'lifecycle_yield': True,
+            'lifecycle_yield': True, 'terminal_turn_yield': True,
             'idle_grace_seconds': 300, 'fairness_seconds': 900})
         denied = await self.client.get('/v1/inference/capabilities', headers={'Authorization': ''})
         self.assertEqual(denied.status_code, 401)
@@ -239,6 +239,26 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entered, ['creative', 'assistant'])
         self.assertEqual(self.s.journal.get(first, 'creative')['state'], 'queued')
         self.assertEqual((await self.client.post(path)).status_code, 200)
+
+    async def test_terminal_turn_event_is_owner_scoped_and_drains_running_call(self):
+        first = await self.grant()
+        call = await self.call(first)
+        peer = await self.grant(key='peer', owner='assistant')
+        waiter = await self.call(peer, owner='assistant')
+        event = {'grant_key': 'turn', 'expected_call_key': 'call', 'terminal_turn': True}
+        path = '/v1/inference/yield'
+        unknown = await self.client.post(path, json=event,
+                                         headers={'Authorization': 'Bearer assistant-test'})
+        self.assertEqual(unknown.status_code, 404)
+        invalid = await self.client.post(path, json={**event, 'terminal_turn': 'true'})
+        self.assertEqual(invalid.status_code, 422)
+        accepted = await self.client.post(path, json=event)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertTrue(accepted.json()['yield_requested'])
+        self.assertEqual(self.s.journal.execution(call['id'], 'creative')['state'], 'running')
+        self.gate.set()
+        await asyncio.wait_for(self.s.observe(waiter['id'], 'assistant'), 2)
+        self.assertEqual(self.entered, ['creative', 'assistant'])
 
     async def test_owner_gone_yields_by_key_for_the_verified_owner_only(self):
         first = await self.grant()

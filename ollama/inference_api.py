@@ -38,6 +38,7 @@ class LifecycleYield(BaseModel):
     model_config = ConfigDict(extra='forbid')
     grant_key: str = Field(min_length=1, max_length=512)
     expected_call_key: str = Field(min_length=1, max_length=512)
+    terminal_turn: bool = Field(default=False, strict=True)
 
 
 def owner(request):
@@ -96,6 +97,7 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         return {**attribution, 'stints': {'version': 1, 'enabled': policy is not None,
                           'dependency_yield': True,
                           'lifecycle_yield': True,
+                          'terminal_turn_yield': True,
                           'idle_grace_seconds': policy.idle_grace_seconds if policy else None,
                           'fairness_seconds': policy.fairness_seconds if policy else None}}
 
@@ -118,7 +120,9 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
 
     @router.post('/yield')
     async def lifecycle_yield(body: LifecycleYield, request: Request):
-        return invoke(supervisor.yield_by_key, checked_owner(request, client_key=body.grant_key), body.grant_key, body.expected_call_key)
+        identity = checked_owner(request, client_key=body.grant_key)
+        return invoke(lambda: supervisor.yield_by_key(identity, body.grant_key, body.expected_call_key,
+                                                      terminal_turn=body.terminal_turn))
 
     @router.post('/grants/yield')
     async def owner_gone(body: OwnerGone, request: Request):
