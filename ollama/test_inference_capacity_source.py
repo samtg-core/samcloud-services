@@ -415,3 +415,47 @@ class DeviceStatsPublication(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SizingParity(unittest.TestCase):
+    """Ticket 1251: the queue stages every catalogued model at the size its loader reserves.
+
+    `InitialReservations._reserve` refuses changed dimensions between stage and
+    load, and on the durable path that refusal fences the resource. So for each
+    catalogued model, under no budget, a budget below and above the catalogue,
+    and an exclusive budget with a cold-load estimate, the size the staged row
+    records must equal the size the loader's reserve() checks it against.
+    """
+    def test_staged_size_equals_loader_size_for_every_catalogued_model(self):
+        from .inference_capacity_source import staged_requirement
+        from .inference_reservation import InitialReservations
+        from .manager import (EMBED_MODELS, VLM_MODELS, WHISPER_MODELS,
+                              match_embed_model, match_vlm_model, match_whisper_model)
+
+        loaders = [(m, match_whisper_model(m)[2]) for m in WHISPER_MODELS]
+        loaders += [(m, match_embed_model(m)[2]) for m in EMBED_MODELS]
+        loaders += [(info['default'], match_vlm_model(info['default'])[1]) for info in VLM_MODELS.values()]
+        self.assertTrue(any(m in EMBED_MODELS for m, _ in loaders))
+        with tempfile.TemporaryDirectory() as tmp:
+            for n, (model, loader_mb) in enumerate(loaders):
+                configs = {
+                    'no budget': {},
+                    'budget below': {'reservation_mb': {model: loader_mb - 100}},
+                    'budget above': {'reservation_mb': {model: loader_mb + 100}},
+                    'exclusive cold load': {'reservation_mb': {model: loader_mb + 100},
+                                            'exclusive_models': (model,), 'shared_queue_enabled': True,
+                                            'cold_load_mb': {model: loader_mb - 50}},
+                }
+                for name, kw in configs.items():
+                    with self.subTest(model=model, config=name):
+                        path = Path(tmp) / f'{n}-{name.replace(" ", "-")}'
+                        settings = QueueSettings(path / 'queue.sqlite', {model: 'gpu'}, **kw)
+                        initial = InitialReservations(path / 'initial.sqlite', None,
+                            registry_owner='owner', service_id='service', models={model: 'gpu'},
+                            budgets=settings.reservation_mb, exclusive_models=settings.exclusive_models,
+                            cold_load_mb=settings.cold_load_mb)
+                        estimate = staged_requirement(model, settings)
+                        self.assertIsNotNone(estimate, 'a catalogued model never asks Ollama')
+                        staged = initial.required_memory(model, initial.load_requirement(model, estimate))
+                        loaded = initial.required_memory(model, loader_mb)
+                        self.assertEqual(staged, loaded)

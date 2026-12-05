@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from .inference_arbiter import Arbiter, Conflict
-from .inference_recovery import DeadLocalBackend, OfflineRecovery
+from .inference_recovery import DeadLocalBackend, OfflineRecovery, ProviderNeverStarted
 from .inference_supervisor import Supervisor
 
 
@@ -17,7 +17,8 @@ class RecoveryTests(unittest.TestCase):
         self.grant=a.submit('creative','one','slice','qwen')
         self.call=a.enqueue(self.grant['id'],'creative','one',{'prompt':'synthetic fixture'})
         a.dispatch_next('slice')
-        if self._testMethodName == 'test_partial_output_is_never_retried':
+        if self._testMethodName in ('test_partial_output_is_never_retried',
+                                    'test_never_started_refuses_work_with_output'):
             a.append_event(self.call['id'],'synthetic delta')
         a.uncertain(self.call['id']);a.close()
         self.r=OfflineRecovery(self.path)
@@ -43,6 +44,51 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(json.loads(audit[0]['evidence'])['new_boot'],self.proof.new_boot)
         with self.assertRaises(Conflict):self.retry(before)
         self.assertEqual(self.r.journal.db.execute('SELECT COUNT(*) FROM backend_attempt_recoveries').fetchone()[0],1)
+
+    def never_started(self, **kw):
+        proof = ProviderNeverStarted(**{'execution_id': self.call['id'], 'resource': 'slice',
+            'host': 'slice', 'raised_before': 'InitialReservations._reserve:320', 'evidence_sha256': 'b'*64, **kw})
+        return self.r.fail_never_started(self.r.inspect(self.call['id']), proof=proof,
+            operator='samclaude-admin:test', code='embedding_sizing_mismatch', detail='never started')
+
+    def test_never_started_fails_releases_and_audits_once(self):
+        rid = self.never_started()
+        row = self.r.journal.execution(self.call['id'], 'creative')
+        self.assertEqual(row['state'], 'failed')
+        self.assertEqual(json.loads(row['result'])['code'], 'embedding_sizing_mismatch')
+        grant = self.r.journal.get(self.grant['id'], 'creative')
+        self.assertIsNone(grant['active_execution'])
+        self.assertEqual(grant['state'], 'granted', 'a work session keeps its turn after a call ends')
+        audit = self.r.journal.db.execute('SELECT * FROM backend_attempt_recoveries').fetchall()
+        self.assertEqual([a['id'] for a in audit], [rid])
+        self.assertEqual(json.loads(audit[0]['evidence'])['action'], 'failed_never_started')
+        with self.assertRaises(Conflict):
+            self.never_started()
+
+    def test_never_started_needs_its_own_attestation(self):
+        with self.assertRaises(TypeError):
+            self.r.fail_never_started(self.r.inspect(self.call['id']), proof=self.proof,
+                operator='x', code='c', detail='d')
+        with self.assertRaises(Conflict):
+            self.never_started(execution_id='someone-else')
+        with self.assertRaises(ValueError):
+            self.never_started(evidence_sha256='short')
+        self.assertEqual(self.r.journal.execution(self.call['id'], 'creative')['state'], 'uncertain')
+
+    def test_never_started_refuses_work_with_output(self):
+        with self.assertRaises(Conflict):
+            self.never_started()
+        self.assertEqual(self.r.journal.execution(self.call['id'], 'creative')['state'], 'uncertain')
+
+    def test_never_started_lets_the_next_call_dispatch(self):
+        other = self.r.journal.submit('assistant', 'two', 'slice', 'qwen')
+        self.r.journal.enqueue(other['id'], 'assistant', 'two', {'prompt': 'next'})
+        self.assertIsNone(self.r.journal.dispatch_next('slice'))
+        # As a queued gateway call does: release_after marks the grant at start.
+        self.r.journal.request_release(self.grant['id'], 'creative')
+        self.never_started()
+        self.assertEqual(self.r.journal.get(self.grant['id'], 'creative')['state'], 'released')
+        self.assertEqual(self.r.journal.dispatch_next('slice')['grant']['id'], other['id'])
 
     def test_same_boot_is_not_death(self):
         with self.assertRaises(Conflict):

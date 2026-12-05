@@ -55,15 +55,62 @@ Staging changes nothing that is live. In order, it:
    the new code without reading a credential or opening a listener. The run
    stops if `--inspect` does not report the new commit.
 
-`--restart` first prints the rollback command. It then:
+`--restart` first prints the rollback command. It then runs
+`restart-held.sh` on the host, which:
 
-- copies the run script to `<run script>.bak-<UTC stamp>-pre-<short>`;
-- repoints the `exec` line;
-- sends TERM to the running gateway, and launchd's KeepAlive starts the new one;
-- waits up to five minutes for `/status` to report the new `loaded_commit`.
+1. copies the run script to `<run script>.bak-<UTC stamp>-pre-<short>`;
+2. replaces the run script with a hold (`exec /bin/sleep 86399`), so launchd's
+   KeepAlive restarts a placeholder and not a gateway;
+3. sends TERM to the old gateway and waits for it to exit, with no deadline and
+   a progress line every 30 s. If it hangs in uvicorn's "Waiting for background
+   tasks to complete" with nothing running, SIGINT ends it (Obelisk, 4 Dec 21:47);
+4. stops every native worker the old gateway left behind: a process of the
+   service user, parent pid 1, listening on a worker port the old composition
+   pins (or on the VLM, whisper or embed child port), whose command matches that
+   worker. Splash workers run in their own session and outlive the gateway. On
+   4 Dec one did, and the new gateway's handoff stayed uncertain from 21:48 to
+   22:36 because it could not confirm the worker was gone (ticket 1251);
+5. writes the run script from the backup with its `exec` line on the new
+   composition and ends the hold. KeepAlive starts the new gateway.
+
+The deploy then waits up to five minutes for `/status` to report the new
+`loaded_commit`.
 
 To roll back, copy the backup over the run script and TERM the new gateway. The
 deploy prints that exact command.
+
+## Recovering an uncertain call
+
+`uncertain` means a backend may still be computing for the call. It holds the
+resource, and nothing on that resource dispatches until the call is resolved.
+Waits stay unbounded: an uncertain call is never failed because it is old. It
+is resolved only on evidence, offline, with the gateway stopped (hold the run
+script as `restart-held.sh` does), through `ollama/inference_recovery.py`:
+
+- **The backend is dead: retry.** `OfflineRecovery.retry_dead_attempt` with a
+  `DeadLocalBackend` attestation: the host has rebooted since the attempt
+  (`old_boot` differs from `new_boot`). The call is queued again under its own
+  id and input.
+- **The backend never started: fail.** `OfflineRecovery.fail_never_started` with
+  a `ProviderNeverStarted` attestation. All three must hold:
+  - the saved failure shape (the `Backend execution uncertain shape` log line)
+    ends before provider dispatch, for example in reservation admission
+    (`_request_lease`, `InitialReservations._reserve`). Quote it in
+    `raised_before`;
+  - a process listing taken with the gateway stopped shows no child process for
+    the model. Archive it and put its SHA-256 in `evidence_sha256`;
+  - the journal shows no result and zero output events. The method checks this
+    itself and refuses otherwise.
+
+  The call is failed with the code you give, and its grant releases if the call
+  asked for that. Its caller resubmits with a new key. No host reboot is needed,
+  because there was never a backend to wait for. First use: Slice, 5 Dec 01:21
+  UTC, an embedding refused at reservation for a 4000/4096 MB size mismatch
+  (ticket 1251).
+
+Both write one row to `backend_attempt_recoveries` with the operator and the
+evidence. Anything else, including a call with output or one whose failure shape
+reaches the provider, stays uncertain until someone who owns the backend decides.
 
 ## Hosts
 
