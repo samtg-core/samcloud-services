@@ -83,6 +83,8 @@ class IdentityStore:
             CREATE TABLE IF NOT EXISTS native_turn_end (
                 scope TEXT NOT NULL, turn_id TEXT NOT NULL,
                 PRIMARY KEY(scope,turn_id));
+            CREATE TABLE IF NOT EXISTS confirmed_terminal_turn (
+                scope TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY(scope,turn_id));
             CREATE TABLE IF NOT EXISTS accepted_native_call (
                 scope TEXT NOT NULL, turn_id TEXT NOT NULL,
                 grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
@@ -111,6 +113,9 @@ class IdentityStore:
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(call_identity)')}
             if 'yield_grant_keys' not in columns:
                 self.db.execute('ALTER TABLE call_identity ADD COLUMN yield_grant_keys TEXT')
+            outbox_columns = {row[1] for row in self.db.execute('PRAGMA table_info(lifecycle_outbox)')}
+            if 'terminal_turn' not in outbox_columns:
+                self.db.execute('ALTER TABLE lifecycle_outbox ADD COLUMN terminal_turn INTEGER NOT NULL DEFAULT 0')
             compaction_columns = {row[1] for row in self.db.execute('PRAGMA table_info(compaction_binding)')}
             for column in ('model','shape_digest'):
                 if column not in compaction_columns:
@@ -253,7 +258,11 @@ class IdentityStore:
             self.db.execute('INSERT INTO turn_call VALUES(?,?,?,?) '
                 'ON CONFLICT(scope,turn_id,grant_key) DO UPDATE SET call_key=excluded.call_key',
                 (scope, turn_id, keys.grant_key, keys.call_key))
-            if self.db.execute('SELECT 1 FROM native_turn_end WHERE scope=? AND turn_id=?',
+            if self.db.execute('SELECT 1 FROM confirmed_terminal_turn WHERE scope=? AND turn_id=?',
+                               (scope, turn_id)).fetchone():
+                self._queue_yields(scope, 'terminal:'+turn_id+':'+keys.call_key,
+                                   [(keys.grant_key, keys.call_key)], terminal_turn=True)
+            elif self.db.execute('SELECT 1 FROM native_turn_end WHERE scope=? AND turn_id=?',
                                (scope,turn_id)).fetchone():
                 # A late intake cannot rewrite an already relayed event. Give it
                 # a new fenced event; a subsequent real call makes it stale safely.
@@ -264,7 +273,7 @@ class IdentityStore:
             self.db.execute('ROLLBACK')
             raise
 
-    def _queue_yields(self, scope, boundary, rows):
+    def _queue_yields(self, scope, boundary, rows, *, terminal_turn=False):
         # Caller owns the transaction. The legacy turn_id column carries the
         # event boundary: a native turn or a namespaced tool-dependency event.
         for grant_key, call_key in rows:
@@ -273,8 +282,8 @@ class IdentityStore:
             if old and old[0] != call_key:
                 raise Conflict('lifecycle event changed its call boundary')
             self.db.execute('INSERT OR IGNORE INTO lifecycle_outbox '
-                '(id,scope,turn_id,grant_key,call_key,state) VALUES(?,?,?,?,?,?)',
-                (uuid.uuid4().hex,scope,boundary,grant_key,call_key,'pending'))
+                '(id,scope,turn_id,grant_key,call_key,state,terminal_turn) VALUES(?,?,?,?,?,?,?)',
+                (uuid.uuid4().hex,scope,boundary,grant_key,call_key,'pending',terminal_turn))
 
     def complete_api(self, scope, turn_id, api_request_id, tool_call_ids):
         """Freeze actual returned tool IDs, not the reusable native API counter."""
@@ -343,14 +352,31 @@ class IdentityStore:
             self.db.execute('ROLLBACK')
             raise
 
+    def confirm_terminal_turn(self, scope, turn_id):
+        """Persist the native terminal receipt even if call acceptance arrives later."""
+        required(scope)
+        required(turn_id)
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            self.db.execute('INSERT OR IGNORE INTO confirmed_terminal_turn VALUES(?,?)', (scope, turn_id))
+            for grant, call in self.db.execute(
+                    'SELECT grant_key,call_key FROM turn_call WHERE scope=? AND turn_id=?', (scope, turn_id)):
+                self._queue_yields(scope, 'terminal:'+turn_id+':'+call, [(grant, call)], terminal_turn=True)
+            self.db.execute('COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+
     def pending_events(self, limit=32, *, after=0):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('bounded event page required')
         if type(after) is not int or after < 0:
             raise ValueError('valid event cursor required')
-        return [dict(zip(('cursor','id','grant_key','expected_call_key'), row)) for row in self.db.execute(
-            "SELECT rowid,id,grant_key,call_key FROM lifecycle_outbox WHERE state='pending' AND rowid>? ORDER BY rowid LIMIT ?",
-            (after, limit))]
+        rows = self.db.execute(
+            "SELECT rowid,id,grant_key,call_key,terminal_turn FROM lifecycle_outbox "
+            "WHERE state='pending' AND rowid>? ORDER BY rowid LIMIT ?", (after, limit))
+        return [dict(cursor=cursor, id=ident, grant_key=grant, expected_call_key=call,
+                     terminal_turn=bool(terminal)) for cursor,ident,grant,call,terminal in rows]
 
     def acknowledge_event(self, event, verdict):
         if verdict not in ('accepted', 'stale'):

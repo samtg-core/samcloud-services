@@ -168,6 +168,21 @@ class LifecycleOutbox(unittest.IsolatedAsyncioTestCase):
     def capabilities():
         return httpx.Response(200, json={'stints': {'lifecycle_yield': True}})
 
+    async def test_terminal_receipt_survives_late_intake_and_older_gateway(self):
+        self.host.confirm_terminal_turn('session', 'turn')
+        keys = self.turn()
+        self.host.confirm_terminal_turn('session', 'turn')
+        reopened = HostBindings(self.path, 'own-profile')
+        event, = reopened.pending_events()
+        self.assertIs(event['terminal_turn'], True)
+        self.assertEqual(event['expected_call_key'], keys.call_key)
+        def old_gateway(request):
+            self.assertEqual(request.url.path, '/v1/inference/capabilities')
+            return self.capabilities()
+        async with self.http(old_gateway) as http:
+            self.assertEqual(await relay_once(DurableConsumer(http), reopened), -1)
+        self.assertEqual(reopened.pending_events(), [event])
+
     async def test_exact_native_turn_and_reopen_preserve_pending_event_without_text(self):
         first = self.turn()
         sibling = self.turn('sibling', 'turn')

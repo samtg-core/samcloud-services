@@ -41,9 +41,12 @@ async def relay_once(consumer, source, *, cursor=None):
     acknowledged = 0
     for event in events:
         try:
-            response = await http.post('/v1/inference/yield', json={
-                'grant_key': event['grant_key'], 'expected_call_key': event['expected_call_key']},
-                timeout=consumer.request_timeout)
+            payload = {'grant_key': event['grant_key'], 'expected_call_key': event['expected_call_key']}
+            if event.get('terminal_turn'):
+                if policy.get('terminal_turn_yield') is not True:
+                    continue
+                payload['terminal_turn'] = True
+            response = await http.post('/v1/inference/yield', json=payload, timeout=consumer.request_timeout)
             verdict = None
             if response.status_code == 200:
                 body = response.json()

@@ -277,6 +277,13 @@ class HostBindings:
         finally:
             store.close()
 
+    def confirm_terminal_turn(self, session_id, turn_id):
+        store = IdentityStore(self.path)
+        try:
+            store.confirm_terminal_turn(owner_scope(self.scope, session_id), turn_id)
+        finally:
+            store.close()
+
     def pending_events(self, after=0):
         store = IdentityStore(self.path)
         try:
