@@ -47,6 +47,45 @@ def _holders(registry,own_service):
 
 
 
+def registry_head(registry, *, service, owner, reservations, native_leases):
+    """Our model that is first in the registry queue and only our native workers keep out.
+
+    reservations: {model: initial reservation row} for models on this resource;
+    native_leases: lease IDs our native workers hold (resident or mid-turn).
+    Returns None whenever the answer is not proved, so the arbiter keeps its
+    ordinary rules. A reservation the registry already granted (`reserved`)
+    must run first: refusing it is the head_wait deadlock of 4 Dec (aae2a3d),
+    and so is any of our blockers that the idle-release path cannot free.
+    """
+    if not isinstance(registry, dict):
+        return None
+    queue = registry.get('queue')
+    head = next((row for row in queue if isinstance(row, dict) and row.get('position') == 1),
+                None) if isinstance(queue, list) else None
+    if head is None or head.get('service_id') != service or head.get('agent_id') != owner:
+        return None
+    if any(row and row.get('state') == 'reserved' for row in reservations.values()):
+        return None
+    model = next((name for name, row in reservations.items() if row and row.get('state') == 'queued'
+                  and row.get('lease_id') == head.get('lease_id')), None)
+    leases = registry.get('leases')
+    if model is None or not isinstance(leases, list):
+        return None
+    active = [row for row in leases if isinstance(row, dict) and row.get('status') == 'active']
+    own = [row for row in active if row.get('service_id') == service and row.get('agent_id') == owner]
+    foreign = [row for row in active if row not in own]
+    if not own or any(row.get('id') not in native_leases for row in own):
+        return None
+    if head.get('exclusive'):
+        return None if foreign else model
+    need, available = head.get('memory_mb'), registry.get('available_memory_mb')
+    own_mb = [row.get('memory_mb') for row in own]
+    if (type(need) is not int or type(available) is not int
+            or any(type(mb) is not int for mb in own_mb)):
+        return None
+    return model if available + sum(own_mb) >= need else None
+
+
 def catalogue_size(model):
     """The size a catalogued backend's own loader reserves, or None.
 
@@ -92,6 +131,7 @@ class ManagerCapacitySource:
         self.last_model = {}
         self.observed_residency = {}
         self.native_leases = {}
+        self.registry_views = {}
         self.observed_cold_reservations = {}
         self.held_for_memory = set()  # (resource, model, lease) logged as waiting for host memory
         self.epoch = 0
@@ -181,6 +221,27 @@ class ManagerCapacitySource:
         for model, lifecycle in residents:
             if blocked - {model}:
                 lifecycle.request_release('capacity_for_other_model')
+
+    def publish_registry_head(self, resource):
+        """Tell the arbiter which of our models the registry serves next, if only our native workers block it."""
+        journal = self.runtime.queue.supervisor.journal
+        initial = getattr(self.runtime.manager, 'initial_reservations', None)
+        registry = self.registry_views.get(resource)
+        if initial is None or registry is None:
+            journal.set_registry_head(resource, None)
+            return
+        natives = set()
+        for _, lifecycle in self.native_lifecycles(resource):
+            if lifecycle.resident is not None:
+                natives.add(lifecycle.resident.lease)
+            natives.update(lease for lease, _ in lifecycle.active.values())
+        reservations = {model: initial.snapshot(model)
+                        for model, target in self.runtime.settings.models.items() if target == resource}
+        head = registry_head(registry, service=initial.service, owner=initial.owner,
+                             reservations=reservations, native_leases=natives)
+        if head != journal.registry_heads.get(resource):
+            log.info('Registry head resource=%s model=%s', resource, head)
+        journal.set_registry_head(resource, head)
 
     def native_lifecycle(self, model):
         from .omlx_client import QueuedWorker
@@ -381,6 +442,7 @@ class ManagerCapacitySource:
 
     async def _refresh(self,physical,epoch):
         manager,settings = self.runtime.manager,self.runtime.settings
+        self.registry_views = {}
         for model,resource in settings.models.items():
             def publish(state,reason):
                 self.publish(resource,state,reason,model=model)
@@ -404,6 +466,7 @@ class ManagerCapacitySource:
                 registry = await source_call(manager.sc.get_resource,resource)
                 if self.paused or epoch != self.epoch:
                     return
+                self.registry_views[resource] = registry
                 handoff = getattr(self.runtime, 'shared_resource', None)
                 if handoff is not None:
                     foreign = handoff._foreign(registry)  # verifies hold policy and snapshot scope
@@ -753,6 +816,11 @@ class ManagerCapacitySource:
                     publish('unknown','observation_unconfirmed')
         if epoch == self.epoch and not self.paused and getattr(self.runtime, 'queue', None) is not None:
             for resource in set(settings.models.values()):
+                try:
+                    self.publish_registry_head(resource)
+                except Exception:
+                    self.runtime.queue.supervisor.journal.set_registry_head(resource, None)
+                    log.warning('Registry head check incomplete resource=%s', resource)
                 try:
                     self.release_idle_for_blocked_demand(resource)
                 except Exception:

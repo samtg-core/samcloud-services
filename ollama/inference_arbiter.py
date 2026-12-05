@@ -139,6 +139,9 @@ class Arbiter:
         if stint_policy is not None and not isinstance(stint_policy, StintPolicy):
             raise TypeError('stint_policy must be service-owned StintPolicy')
         self.stint_policy = stint_policy
+        # resource -> model the capacity source reports first in the registry
+        # queue and held back only by this service's native workers.
+        self.registry_heads = {}
         path = Path(path)
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -365,13 +368,43 @@ class Arbiter:
                      and row['model'] not in skip_models
                      and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
 
+    def set_registry_head(self, resource, model):
+        """Capacity source: our model is first in the registry queue (or None).
+
+        The registry grants strictly first come, first served. While our own
+        model is first there and only our resident native workers keep it out,
+        no other model's turn may start past its queued call: running turns
+        finish (every tool round included), then the device goes idle and the
+        idle-release path frees it. Keyed to registry order, not a timer
+        (ticket 1242; head_wait_seconds stays off on Obelisk after aae2a3d).
+        """
+        required(resource)
+        if model is None:
+            self.registry_heads.pop(resource, None)
+        else:
+            self.registry_heads[resource] = required(model)
+
+    def _registry_head(self, resource):
+        model = self.registry_heads.get(resource)
+        if model is None:
+            return None
+        return self.db.execute("""SELECT g.* FROM grants g WHERE g.resource=? AND g.model=?
+            AND g.state='queued' AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id
+            AND e.state='queued') ORDER BY g.queue_order LIMIT 1""", (resource, model)).fetchone()
+
     def _aged_head(self, resource, now):
         """The call that has waited past the head-of-line bound, if any.
+
+        The registry head, when the capacity source reports one with a queued
+        call here, is returned first and without waiting for any bound.
 
         The oldest-placed grant with a queued call among the highest waiting
         priority. Returned only once that call has waited head_wait_seconds;
         the caller then refuses to start another model's turn past it.
         """
+        head = self._registry_head(resource)
+        if head is not None:
+            return head
         policy = self.stint_policy
         if policy is None or policy.head_wait_seconds is None:
             return None
@@ -401,9 +434,10 @@ class Arbiter:
 
     def _passes_aged_head(self, candidate, aged):
         """Whether starting `candidate` would pass a head that has waited too long."""
+        rank = self.stint_policy.rank if self.stint_policy is not None else (lambda model: 1)
         return (aged is not None and candidate is not None and candidate['id'] != aged['id']
                 and candidate['model'] != aged['model']
-                and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
+                and rank(candidate['model']) <= rank(aged['model']))
 
     def _parked_cutoff(self, now=None):
         grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
