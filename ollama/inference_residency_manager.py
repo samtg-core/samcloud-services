@@ -124,12 +124,9 @@ class ManagerResidency:
         mm = self.claims.pop(model, None)
         if mm is None:
             return
-        # Release exactly once, against the claimed object, not a replacement
-        # that happens to occupy the same model name after a manual mutation.
-        if self.manager.models.get(model) is mm:
-            self.manager.release(model)
-        else:
-            mm.in_flight -= 1
+        # The metadata worker pinned this object across the registry call.
+        # Dropping that pin must preserve the last real request's idle clock.
+        mm.in_flight -= 1
 
     def _own(self, model, task):
         self.operations[model].add(task)

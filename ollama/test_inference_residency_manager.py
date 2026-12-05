@@ -99,7 +99,22 @@ class Binding(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mm.lease_id,'new')
         self.assertEqual(self.mm.in_flight,0)
         self.assertTrue(self.binding.ready('qwen'))
-        self.assertGreater(self.mm.last_used,0)
+        self.assertEqual(self.mm.last_used, 0)
+
+    async def test_work_finishing_during_renewal_keeps_its_completion_time(self):
+        self.client.release.clear()
+        renewal = self.binding.begin('qwen')
+        await self.entered()
+        with self.manager.serving('qwen'):
+            self.assertEqual(self.mm.in_flight, 2)
+        finished = self.mm.last_used
+        self.assertGreater(finished, 0)
+        self.assertEqual(self.mm.in_flight, 1)
+        self.client.release.set()
+        await renewal
+        await self.binding.drain()
+        self.assertEqual(self.mm.in_flight, 0)
+        self.assertEqual(self.mm.last_used, finished)
 
     async def test_cancelled_renewal_observer_does_not_unclaim_actual_worker(self):
         self.client.release.clear()
