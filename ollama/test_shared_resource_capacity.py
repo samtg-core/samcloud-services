@@ -588,6 +588,69 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.initial.snapshot('qwen')['lease_id'],'own-2')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
 
+    async def test_our_queued_head_frees_our_resident_exclusive_once_no_turn_holds(self):
+        # Task 1876 (Obelisk, 5 Dec 05:28-05:56): the resident BF16 exclusive
+        # kept our own queued lane lease, first in the registry queue, out.
+        import json
+        config = self.root/'queue.json'
+        config.write_text(json.dumps(dict(journal=str(self.root/'queue.sqlite'),
+            models={'qwen':'gpu', 'inkling':'gpu'}, reservation_mb={'qwen':61440, 'inkling':60},
+            exclusive_models=['qwen'], shared_queue_enabled=True)))
+        settings = self.runtime.settings = QueueSettings.from_file(config)
+        self.initial.models['inkling'] = 'gpu'
+        self.initial.exclusive_models = frozenset(settings.exclusive_models)
+        self.initial.budgets = dict(settings.reservation_mb)
+        self.source.binding.models['inkling'] = 'gpu'
+        self.runtime.residency_actor.store.exclusive_budgets = {'qwen':61440}
+        view, request = self.view, self.request
+
+        def ranked(resource):  # the live registry numbers its queue
+            current = view(resource)
+            for position, row in enumerate(current['queue'], 1):
+                row['position'] = position
+            return current
+
+        def behind_exclusive(**body):  # an active exclusive holds the whole pool
+            held = any(r['status'] == 'active' and r['exclusive'] for r in self.rows)
+            receipt = request(**body)
+            if held:
+                self.rows[-1]['status'] = 'queued'
+                receipt = dict(receipt, status='queued')
+            return receipt
+        self.client.get_resource, self.client.request_lease = ranked, behind_exclusive
+        lease = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
+                                     memory_mb=61440, ttl_seconds=LEASE_TTL)
+        self.manager.models['qwen'] = SimpleNamespace(name='qwen', lease_id=lease, memory_mb=40000, in_flight=0)
+        self.running = [{'name':'qwen'}]
+        journal = self.runtime.queue.supervisor.journal
+        grant = journal.submit('eval', 'case-40', 'gpu', 'qwen')
+        journal.enqueue(grant['id'], 'eval', 'case-40', {'messages':[]})
+        self.assertEqual(journal.dispatch_next('gpu')['grant']['id'], grant['id'])
+        lane = journal.submit('lane', 'turn', 'gpu', 'inkling')
+        call = journal.enqueue(lane['id'], 'lane', 'call', {'messages':[]})
+
+        await self.source.refresh(self.physical)  # the lane stages: queued behind the exclusive
+        self.assertEqual(self.rows[-1]['status'], 'queued')
+        await self.source.refresh(self.physical)  # the BF16 call runs: the turn holds
+        self.assertEqual(journal.registry_heads, {'gpu':'inkling'})
+        self.assertIsNone(self.runtime.shared_resource.task)
+        execution = journal.db.execute("SELECT id FROM executions WHERE grant_id=?",
+                                       (grant['id'],)).fetchone()['id']
+        journal.finish(execution, {'answer':'done'})
+        journal.request_yield(grant['id'], 'eval')
+
+        await self.source.refresh(self.physical)  # turn over: release, no timer
+        self.assertEqual((await self.runtime.shared_resource.task)['phase'], 'idle')
+        self.assertEqual(self.manager.models, {})
+        self.assertEqual(self.rows[0]['status'], 'released')
+        self.assertEqual(self.rows[-1]['status'], 'active')  # the registry granted the lane
+        self.assertEqual(self.initial.snapshot('inkling')['lease_id'], self.rows[-1]['id'])
+        self.assertEqual(journal.execution(call['id'], 'lane')['state'], 'queued')
+        await self.source.refresh(self.physical)
+        self.assertEqual(self.initial.snapshot('inkling')['state'], 'reserved')
+        self.assertEqual(journal.registry_heads, {})
+        self.assertIs(self.source.permitted_model('gpu', 'inkling'), True)
+
     async def test_explicitly_cancelled_demand_releases_unused_staged_reservation(self):
         grant=self.demand()
         await self.source.refresh(self.physical)

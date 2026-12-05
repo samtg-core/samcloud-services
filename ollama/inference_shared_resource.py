@@ -6,12 +6,15 @@ The local journal stores recovery identities, never another capacity budget.
 """
 import asyncio
 import json
+import logging
 import time
 import subprocess
 
 from .inference_arbiter import Conflict
 from .inference_events import source_call
 from .inference_reservation import matches_claim, needs_settlement
+
+log = logging.getLogger(__name__)
 
 
 def cold_vision_absent():
@@ -142,6 +145,21 @@ class ResourceHandoff:
         source = getattr(self.runtime, 'capacity_source', None)
         return source is not None and source.turn_hold(self.resource, for_service=True)
 
+    def _own_head(self, view):
+        """(model, lease) of our registry head that only our residency keeps out, or None.
+
+        Recomputed from the fresh view after quiescence, with the strict turn
+        hold (ticket 1876). An incomplete check is not proof: None.
+        """
+        source = getattr(self.runtime, 'capacity_source', None)
+        if source is None:
+            return None
+        try:
+            return source.resident_head_release(self.resource, view)
+        except Exception:
+            log.warning('Registry head check incomplete during handoff resource=%s', self.resource)
+            return None
+
     async def _retire_natives(self):
         """Idle-resident native workers end through their own stop -> reconcile path."""
         for lifecycle in self._natives():
@@ -194,8 +212,14 @@ class ResourceHandoff:
                 # A queued foreign lease waits for the turn holding this device
                 # to end; unsettled debt or a dead vision child cannot wait.
                 foreign_wins = foreign is not None and not self._turn_hold()
+                # Our own registry head, kept out only by our residency, waits
+                # likewise, but for any turn: the strict hold, not only one
+                # held against a foreign service (ticket 1876).
+                head = None
                 if not foreign_wins and resident and not own_debt and not ended_child:
-                    return self._finish()
+                    head = self._own_head(view)
+                    if head is None:
+                        return self._finish()
                 await self._retire_natives()
                 rows = await source_call(lambda:manager.sc.list_leases(
                     resource_id=self.resource, service_id=self.initial.service))
@@ -239,7 +263,8 @@ class ResourceHandoff:
                             continue
                         allocations.append(allocation)
                 # Save exact IDs BEFORE unloading can erase manager inventory.
-                self._save('unloading', contender=foreign['id'] if foreign else None, allocations=allocations)
+                contender = foreign['id'] if foreign else head[1] if head else None
+                self._save('unloading', contender=contender, allocations=allocations)
             await self._retire_natives()
             for allocation in allocations:
                 model = allocation['model']

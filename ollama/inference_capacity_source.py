@@ -47,16 +47,20 @@ def _holders(registry,own_service):
 
 
 
-def registry_head(registry, *, service, owner, reservations, native_leases):
-    """Our model that is first in the registry queue and only our native workers keep out.
+def registry_head(registry, *, service, owner, reservations, releasable_leases):
+    """Our model that is first in the registry queue and only our own releasable leases keep out.
 
     reservations: {model: initial reservation row} for models on this resource;
-    native_leases: lease IDs our native workers hold (resident or mid-turn).
+    releasable_leases: lease IDs this gateway frees on its own: our native
+    workers' (resident or mid-turn; the idle release frees them) and the exact
+    leases of our Ollama-resident models on this resource (the resource
+    handoff unloads and releases them, ticket 1876).
     Returns None whenever the answer is not proved, so the arbiter keeps its
     ordinary rules. A reservation the registry already granted (`reserved`)
     must run first: refusing it is the head_wait deadlock of 4 Dec (aae2a3d),
-    and so is any blocker the idle-release path cannot free (a foreign or
-    Ollama-resident lease, or an unsettled HOLD the head cannot fit beside).
+    and so is any blocker this gateway cannot free (a foreign lease, an own
+    lease outside releasable_leases, or an unsettled HOLD the head cannot fit
+    beside).
     """
     if not isinstance(registry, dict):
         return None
@@ -83,16 +87,60 @@ def registry_head(registry, *, service, owner, reservations, native_leases):
     active = [row for row in leases if isinstance(row, dict) and row.get('status') == 'active']
     own = [row for row in active if row.get('service_id') == service and row.get('agent_id') == owner]
     foreign = [row for row in active if row not in own]
-    if not own or any(row.get('id') not in native_leases for row in own):
+    if not own or any(row.get('id') not in releasable_leases for row in own):
         return None
     if head.get('exclusive'):
         return None if foreign else model
+    if any(row.get('exclusive') for row in foreign):
+        return None  # a foreign exclusive holds the whole pool, whatever available says
     need, available = head.get('memory_mb'), registry.get('available_memory_mb')
-    own_mb = [row.get('memory_mb') for row in own]
-    if (type(need) is not int or type(available) is not int
-            or any(type(mb) is not int for mb in own_mb)):
+    if type(need) is not int or type(available) is not int:
         return None
-    return model if available + sum(own_mb) >= need else None
+    freeable = 0
+    for row in own:
+        mb = row.get('memory_mb')
+        if row.get('exclusive'):
+            # The registry does not charge an active exclusive with a null
+            # size in available_memory_mb (Obelisk, 5 Dec: 131072 available
+            # beside our BF16 exclusive), so releasing it frees nothing more.
+            if mb is not None:
+                return None  # sized exclusive: whether it is charged is unproved
+            continue
+        if type(mb) is not int:
+            return None
+        freeable += mb
+    return model if available + freeable >= need else None
+
+
+def manager_residents(runtime, resource):
+    """{model: lease ID} for our manager-resident (Ollama and other managed) models on this resource."""
+    models = runtime.settings.models
+    return {name: getattr(mm, 'lease_id', None)
+            for name, mm in getattr(runtime.manager, 'models', {}).items()
+            if models.get(name) == resource}
+
+
+def own_registry_head(runtime, lifecycles, resource, registry):
+    """(head model or None, reservations) for one registry view of this resource.
+
+    lifecycles: (model, native lifecycle) pairs on the resource. Their resident
+    and mid-turn leases, and our manager-resident models' exact leases, are
+    the ones this gateway can free itself.
+    """
+    initial = getattr(runtime.manager, 'initial_reservations', None)
+    if initial is None or registry is None:
+        return None, {}
+    releasable = set()
+    for _, lifecycle in lifecycles:
+        if lifecycle.resident is not None:
+            releasable.add(lifecycle.resident.lease)
+        releasable.update(lease for lease, _ in lifecycle.active.values())
+    releasable.update(lease for lease in manager_residents(runtime, resource).values() if lease)
+    reservations = {model: initial.snapshot(model)
+                    for model, target in runtime.settings.models.items() if target == resource}
+    head = registry_head(registry, service=initial.service, owner=initial.owner,
+                         reservations=reservations, releasable_leases=releasable)
+    return head, reservations
 
 
 def catalogue_size(model):
@@ -232,25 +280,75 @@ class ManagerCapacitySource:
                 lifecycle.request_release('capacity_for_other_model')
 
     def publish_registry_head(self, resource):
-        """Tell the arbiter which of our models the registry serves next, if only our native workers block it."""
+        """Tell the arbiter which of our models the registry serves next, if only leases we can free block it."""
         journal = self.runtime.queue.supervisor.journal
-        initial = getattr(self.runtime.manager, 'initial_reservations', None)
-        registry = self.registry_views.get(resource)
-        if initial is None or registry is None:
-            journal.set_registry_head(resource, None)
-            return
-        natives = set()
-        for _, lifecycle in self.native_lifecycles(resource):
-            if lifecycle.resident is not None:
-                natives.add(lifecycle.resident.lease)
-            natives.update(lease for lease, _ in lifecycle.active.values())
-        reservations = {model: initial.snapshot(model)
-                        for model, target in self.runtime.settings.models.items() if target == resource}
-        head = registry_head(registry, service=initial.service, owner=initial.owner,
-                             reservations=reservations, native_leases=natives)
+        head, _ = own_registry_head(self.runtime, self.native_lifecycles(resource), resource,
+                                   self.registry_views.get(resource))
         if head != journal.registry_heads.get(resource):
             log.info('Registry head resource=%s model=%s', resource, head)
         journal.set_registry_head(resource, head)
+
+    def resident_head_release(self, resource, registry):
+        """The registry head that only our Ollama residency keeps out, when freeing it passes nobody.
+
+        Returns (head model, its queued lease ID), or None when any of these
+        is not proved from this registry view and the journal: our model is
+        first in the registry queue and fits once our own leases go
+        (`registry_head`); the head model is not itself resident; one of our
+        manager models is resident on the resource; no turn holds the device
+        (strict: in-flight calls, active native work, held claims, a granted
+        turn, not only against a foreign service); and no call of a model the
+        handoff would retire, nor a parked turn, was placed before the head's
+        call. The handoff retires every manager resident and every resident
+        native worker on the resource (`ResourceHandoff._retire_natives`), so
+        all of them are checked, not only the manager models (codex review,
+        PR 213). Only then may the resource handoff drain and release the
+        residency: no timer, and a granted (`reserved`) reservation is never
+        refused (aae2a3d). `ResourceHandoff._run` calls this again after
+        quiescence, so the post-drain proof checks the same set.
+        """
+        residents = manager_residents(self.runtime, resource)
+        if not residents:
+            return None
+        natives = dict(self.native_lifecycles(resource))
+        head, reservations = own_registry_head(self.runtime, natives.items(), resource, registry)
+        if head is None or head in residents:
+            return None
+        native = natives.get(head)
+        if native is not None and (native.active or native.resident is not None):
+            return None
+        if self.turn_hold(resource):
+            return None
+        retired = set(residents) | {model for model, lifecycle in natives.items()
+                                    if lifecycle.resident is not None or lifecycle.active}
+        journal = self.runtime.queue.supervisor.journal
+        if not journal.registry_head_first(resource, head, retired):
+            return None
+        return head, reservations[head]['lease_id']
+
+    def release_resident_for_registry_head(self, resource):
+        """Start the resource handoff when our Ollama residency alone keeps the published head out.
+
+        Returns True when the handoff was started (it pauses this source).
+        One handoff at a time: a running one is left to finish, and
+        `ResourceHandoff._run` re-proves the condition after it drains.
+        """
+        handoff = getattr(self.runtime, 'shared_resource', None)
+        journal = self.runtime.queue.supervisor.journal
+        published = journal.registry_heads.get(resource)
+        if (handoff is None or handoff.resource != resource or published is None
+                or getattr(self.runtime, '_external_quiesce', False)
+                or (handoff.task is not None and not handoff.task.done())
+                or handoff.snapshot()['phase'] != 'idle'):
+            return False
+        release = self.resident_head_release(resource, self.registry_views.get(resource))
+        if release is None or release[0] != published:
+            return False
+        log.info('Registry head waits on our residency; releasing it resource=%s model=%s lease=%s '
+                 'residents=%s', resource, release[0], release[1],
+                 sorted(manager_residents(self.runtime, resource)))
+        handoff.begin()
+        return True
 
     def native_lifecycle(self, model):
         from .omlx_client import QueuedWorker
@@ -834,3 +932,8 @@ class ManagerCapacitySource:
                     self.release_idle_for_blocked_demand(resource)
                 except Exception:
                     log.warning('Idle native worker release check incomplete resource=%s', resource)
+                try:
+                    if self.release_resident_for_registry_head(resource):
+                        return  # the handoff paused this source; nothing more to publish
+                except Exception:
+                    log.warning('Resident release check for registry head incomplete resource=%s', resource)
