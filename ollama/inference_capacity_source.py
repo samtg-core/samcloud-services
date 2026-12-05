@@ -297,25 +297,32 @@ class ManagerCapacitySource:
         (`registry_head`); the head model is not itself resident; one of our
         manager models is resident on the resource; no turn holds the device
         (strict: in-flight calls, active native work, held claims, a granted
-        turn, not only against a foreign service); and no call of a resident
-        model, nor a parked turn, was placed before the head's call. Only then
-        may the resource handoff drain and release the residency: no timer,
-        and a granted (`reserved`) reservation is never refused (aae2a3d).
+        turn, not only against a foreign service); and no call of a model the
+        handoff would retire, nor a parked turn, was placed before the head's
+        call. The handoff retires every manager resident and every resident
+        native worker on the resource (`ResourceHandoff._retire_natives`), so
+        all of them are checked, not only the manager models (codex review,
+        PR 213). Only then may the resource handoff drain and release the
+        residency: no timer, and a granted (`reserved`) reservation is never
+        refused (aae2a3d). `ResourceHandoff._run` calls this again after
+        quiescence, so the post-drain proof checks the same set.
         """
         residents = manager_residents(self.runtime, resource)
         if not residents:
             return None
-        head, reservations = own_registry_head(self.runtime, self.native_lifecycles(resource),
-                                               resource, registry)
+        natives = dict(self.native_lifecycles(resource))
+        head, reservations = own_registry_head(self.runtime, natives.items(), resource, registry)
         if head is None or head in residents:
             return None
-        native = dict(self.native_lifecycles(resource)).get(head)
+        native = natives.get(head)
         if native is not None and (native.active or native.resident is not None):
             return None
         if self.turn_hold(resource):
             return None
+        retired = set(residents) | {model for model, lifecycle in natives.items()
+                                    if lifecycle.resident is not None or lifecycle.active}
         journal = self.runtime.queue.supervisor.journal
-        if not journal.registry_head_first(resource, head, residents):
+        if not journal.registry_head_first(resource, head, retired):
             return None
         return head, reservations[head]['lease_id']
 

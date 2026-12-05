@@ -29,6 +29,7 @@ from .inference_shared_resource import ResourceHandoff
 
 BF16, LANE, LANE2 = ('qwen4:35b-a3b-bf16', 'inkling-2-mini:26b-splash-dflash2-128k',
                      'inkling-2-mini:26b-splash-dflash2-128k-b')
+MANAGED, NATIVE = 'qwen4:35b-a3b-q8', 'inkling-2-mini:26b-splash-dflash2-128k-c'
 SVC, OWNER = 'obelisk-services/model-service', 'user:79'
 POOL = 131072
 
@@ -350,6 +351,115 @@ class ResidentRelease(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.handoff.task)['phase'], 'idle')
         self.manager.unload.assert_not_called()
         self.client.release_lease.assert_not_called()
+
+
+
+class ResidentReleaseBesideNative(unittest.IsolatedAsyncioTestCase):
+    """Order is checked against every model the handoff retires (codex review, PR 213).
+
+    Shared residency: our Ollama model M and our native worker B each hold a
+    sized 61440 MiB shared lease on the 131072 MiB pool, 8192 free; lane A
+    waits at registry position 1 for 61440. Freeing M and B lets A in, and
+    the handoff retires B as well as M (`ResourceHandoff._retire_natives`),
+    so an earlier queued B turn must keep its place exactly as an M turn would.
+    """
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.rows = [lease('lease_m'), lease('lease_b'), lease('lease_lane', status='queued')]
+        self.client = SimpleNamespace(get_resource=self.view, list_leases=lambda **_: [dict(r) for r in self.rows],
+                                      request_lease=Mock(side_effect=self.request), release_lease=Mock())
+        models = {MANAGED: 'gpu', NATIVE: 'gpu', LANE: 'gpu'}
+        self.initial = InitialReservations(self.root / 'initial.sqlite', self.client,
+            registry_owner=OWNER, service_id=SVC, models=models)
+        with self.assertRaises(CapacityDeferred):
+            self.initial.stage(LANE, resource='gpu', service_id=SVC, memory_mb=61440, ttl_seconds=3600)
+        self.assertEqual(self.initial.snapshot(LANE)['state'], 'queued')
+        self.models = {MANAGED: SimpleNamespace(name=MANAGED, lease_id='lease_m', in_flight=0)}
+        self.manager = SimpleNamespace(sc=self.client, models=self.models, initial_reservations=self.initial,
+            ollama=SimpleNamespace(list_running=lambda: [{'name': MANAGED}]), unload=Mock(),
+            residency_renewal=SimpleNamespace(resume=Mock()))
+        self.journal = Arbiter(self.root / 'queue.sqlite')
+        self.capacity = CapacityEvents({'gpu'})
+        self.during_quiesce = lambda: None
+
+        async def quiesce(**kwargs):
+            self.during_quiesce()
+            return {'drained': True}
+        self.runtime = SimpleNamespace(manager=self.manager, settings=SimpleNamespace(models=models),
+            capacity=self.capacity, capacity_source=None,
+            queue=SimpleNamespace(supervisor=SimpleNamespace(journal=self.journal), held_claims={}),
+            residency_actor=None, quiesce=quiesce, resume=Mock(side_effect=self.capacity.resume))
+        self.source = self.runtime.capacity_source = ManagerCapacitySource(self.runtime, None, work_permitted=True)
+        self.handoff = self.runtime.shared_resource = ResourceHandoff(self.runtime)
+        # Native worker B: idle-resident on its own sized lease.
+        self.native = SimpleNamespace(resident=SimpleNamespace(lease='lease_b'), active={},
+                                      release_resident=Mock())
+        self.source.native_lifecycles = lambda resource: iter([(NATIVE, self.native)] if resource == 'gpu' else [])
+        self.handoff._natives = lambda: [self.native]
+
+    async def asyncTearDown(self):
+        if self.handoff.task is not None:
+            await self.handoff.task
+        self.journal.close()
+        self.tmp.cleanup()
+
+    def view(self, resource='gpu'):
+        return view([dict(r) for r in self.rows], [queued('lease_lane', 1)], available=8192)
+
+    def request(self, **body):
+        return {'status_code': 202, 'lease_id': 'lease_lane', 'status': 'queued'}
+
+    def call(self, owner, model, key):
+        grant = self.journal.submit(owner, f'{owner}/{key}', 'gpu', model)
+        return grant, self.journal.enqueue(grant['id'], owner, key, {'operation': 'chat'})
+
+    def refresh(self):
+        self.source.registry_views = {'gpu': self.view()}
+        self.source.publish_registry_head('gpu')
+        return self.source.release_resident_for_registry_head('gpu')
+
+    def assert_untouched(self):
+        self.manager.unload.assert_not_called()
+        self.client.release_lease.assert_not_called()
+        self.native.release_resident.assert_not_called()
+        self.assertIn(MANAGED, self.models)
+
+    def test_freeing_both_residents_is_what_lets_the_lane_in(self):
+        self.assertEqual(head(self.view(), {LANE: self.initial.snapshot(LANE)},
+                              frozenset({'lease_m', 'lease_b'})), LANE)
+        self.assertIsNone(head(self.view(), {LANE: self.initial.snapshot(LANE)}, frozenset({'lease_m'})))
+
+    async def test_an_older_native_turn_keeps_both_residents(self):
+        _, early = self.call('creative', NATIVE, 'b-1')  # placed before the lane head
+        self.call('lane', LANE, 'lane-1')
+        self.assertIsNone(self.source.resident_head_release('gpu', self.view()))
+        self.assertIs(self.refresh(), False)
+        self.assertEqual(self.journal.registry_heads, {'gpu': LANE})  # the fence is up
+        self.assertIsNone(self.handoff.task)
+        self.assert_untouched()
+        self.assertEqual(self.journal.execution(early['id'], 'creative')['state'], 'queued')
+
+    async def test_a_later_native_turn_does_not_keep_the_lane_out(self):
+        self.call('lane', LANE, 'lane-1')
+        self.call('creative', NATIVE, 'b-1')  # placed after the lane: does not count
+        self.assertEqual(self.source.resident_head_release('gpu', self.view()), (LANE, 'lease_lane'))
+
+    async def test_the_handoff_rechecks_native_order_after_quiesce(self):
+        self.call('lane', LANE, 'lane-1')
+
+        def older_native_call_appears():
+            # Seen only after the drain: a B call placed before the lane head.
+            grant = self.journal.submit('creative', 'creative/b-0', 'gpu', NATIVE)
+            with self.journal.transaction():
+                self.journal.db.execute('UPDATE grants SET queue_order=0 WHERE id=?', (grant['id'],))
+            self.journal.enqueue(grant['id'], 'creative', 'b-0', {'operation': 'chat'})
+        self.during_quiesce = older_native_call_appears
+        self.assertTrue(self.refresh())
+        self.assertEqual((await self.handoff.task)['phase'], 'idle')
+        self.assert_untouched()
+        self.runtime.resume.assert_called_once()
 
 
 if __name__ == '__main__':
