@@ -639,15 +639,17 @@ class Arbiter:
         if parent['state'] != 'queued' or parent['handoff_reason'] != 'dependency_wait':
             self._close_parent_continuations(parent['id'])
             return
-        if self.db.execute("SELECT 1 FROM grants WHERE resource=? "
-                           "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchone():
-            # Capacity may have allowed unrelated work while a pre-provider
-            # child was deferred. Cancelling that child cannot preempt it.
+        another_owner = self.db.execute("SELECT 1 FROM grants WHERE resource=? "
+            "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchone()
+        if another_owner and not (self.stint_policy and self.stint_policy.capacity_parallel):
             self._close_parent_continuations(parent['id'])
             return
-        self.db.execute("UPDATE grants SET state='granted',queue_order=?,yield_requested=0,"
+        # When a peer still owns a lane, preserve the returning parent's
+        # place without claiming capacity or preempting that peer.
+        state = 'queued' if another_owner else 'granted'
+        self.db.execute("UPDATE grants SET state=?,queue_order=?,yield_requested=0,"
             "handoff_reason='dependency_return',idle_since=?,updated=? WHERE id=?",
-            (link['parent_queue_order'], now, now, parent['id']))
+            (state, link['parent_queue_order'], now, now, parent['id']))
         self.db.execute("UPDATE dependency_continuations SET phase='returned' WHERE execution_id=?",
                         (execution_id,))
 
@@ -902,6 +904,35 @@ class Arbiter:
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
             return self.execution(execution_id, owner)
 
+    def _handoff_reason(self, grant, now, model_permission, permitted_model):
+        resource = grant['resource']
+        reason = 'explicit_yield' if grant['yield_requested'] else None
+        if model_permission is False:
+            # Running/unknown work returned above. Only an idle
+            # preference can yield to another model's available fit.
+            reason = 'capacity_changed'
+        policy = self.stint_policy
+        if (reason is None and policy is not None and
+                grant['lifetime'] == 'work_session' and
+                self._ready_grant(resource, grant['id'],permitted_model) is not None):
+            if (policy.idle_grace_seconds is not None and grant['idle_since'] is not None
+                    and now - grant['idle_since'] >= policy.idle_grace_seconds):
+                reason = 'idle_grace'
+            elif (not self._has_return_credit(grant['id'])
+                    and policy.fairness_seconds is not None and grant['stint_started'] is not None
+                    and now - grant['stint_started'] >= policy.fairness_seconds):
+                reason = 'fair_share'
+        if (reason is None and self._aged_waiter(resource, grant, now)
+                and not self._has_return_credit(grant['id'])):
+            # Another call at equal or higher priority has waited past
+            # the bound while this turn kept the device: hand off
+            # between calls, whatever model either is on. A turn that
+            # never yields must not hold the device for ever (Obelisk,
+            # 4 Dec: one 90-minute lane-B turn kept a same-model owner
+            # waiting 87 min and lane A 37 min).
+            reason = 'head_wait'
+        return reason
+
     def _held_tool_call(self, owner):
         """The last dispatched chat still owns its turn while local tools run."""
         if owner['state'] != 'granted' or owner['lifetime'] != 'work_session' or owner['active_execution']:
@@ -980,6 +1011,25 @@ class Arbiter:
             owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
                                      "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
                                      (resource,)).fetchall()
+            # Each dependent call inherits its own parent's place. Park idle
+            # parents together before selecting a worker. This avoids two
+            # held tool turns each waiting for the other lane to give way.
+            # Dispatch below still checks the child's actual model permission.
+            if self.stint_policy and self.stint_policy.capacity_parallel and len(owners) > 1:
+                for owner in owners[:]:
+                    if (owner['state'] == 'granted' and owner['yield_requested']
+                            and not owner['release_requested'] and not owner['active_execution']
+                            and self._dispatch_dependency(owner, None, now) is not None):
+                        owners.remove(owner)
+            if self.stint_policy and self.stint_policy.capacity_parallel and len(owners) > 1:
+                for owner in owners[:]:
+                    if owner['state'] != 'granted' or owner['active_execution'] or owner['release_requested']:
+                        continue
+                    permission = True if permitted_model is None else permitted_model(resource, owner['model'])
+                    reason = self._handoff_reason(owner, now, permission, permitted_model)
+                    if reason is not None:
+                        self._handoff(owner, reason, now)
+                        owners.remove(owner)
             # Additional owners borrow capacity for one call. Clear a
             # recovered idle borrower without disturbing the remaining owners.
             for owner in owners[:]:
@@ -1022,35 +1072,9 @@ class Arbiter:
                 if dependent is not None:
                     grant, dependency_selected = dependent, True
             if grant is not None and not slot and not dependency_selected:
-                reason = 'explicit_yield' if grant['yield_requested'] else None
                 model_permission = (True if permitted_model is None else
                                     permitted_model(resource,grant['model']))
-                if model_permission is False:
-                    # Running/unknown work returned above. Only an idle
-                    # preference can yield to another model's available fit.
-                    reason = 'capacity_changed'
-                policy = self.stint_policy
-                if (reason is None and policy is not None and
-                        grant['lifetime'] == 'work_session' and
-                        self._ready_grant(resource, grant['id'],permitted_model) is not None):
-                    if (policy.idle_grace_seconds is not None and grant['idle_since'] is not None
-                            and now - grant['idle_since'] >= policy.idle_grace_seconds):
-                        reason = 'idle_grace'
-                    elif (not self.db.execute("SELECT 1 FROM dependency_continuations "
-                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()
-                            and policy.fairness_seconds is not None and grant['stint_started'] is not None
-                            and now - grant['stint_started'] >= policy.fairness_seconds):
-                        reason = 'fair_share'
-                if (reason is None and self._aged_waiter(resource, grant, now)
-                        and not self.db.execute("SELECT 1 FROM dependency_continuations "
-                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()):
-                    # Another call at equal or higher priority has waited past
-                    # the bound while this turn kept the device: hand off
-                    # between calls, whatever model either is on. A turn that
-                    # never yields must not hold the device for ever (Obelisk,
-                    # 4 Dec: one 90-minute lane-B turn kept a same-model owner
-                    # waiting 87 min and lane A 37 min).
-                    reason = 'head_wait'
+                reason = self._handoff_reason(grant, now, model_permission, permitted_model)
                 if reason is not None:
                     self._handoff(grant, reason, now)
                     grant = None

@@ -175,6 +175,32 @@ class CapacityAdmission(unittest.TestCase):
         self.journal.yield_by_key('seat', 'b-turn', 'call', terminal_turn=True)
         self.assertEqual(self.dispatch()['execution']['id'], waiting)
 
+    def test_two_tool_dependencies_keep_each_parents_original_place(self):
+        a, ax = self.enqueue('a', 'first')
+        b, bx = self.enqueue('b', 'second')
+        self.dispatch()
+        self.dispatch()
+        tools = {'choices': [{'finish_reason': 'tool_calls'}]}
+        self.journal.finish(ax, tools)
+        self.journal.finish(bx, tools)
+        before = [self.journal.get(g, 'seat')['queue_order'] for g in (a, b)]
+        children = {}
+        for parent in ('second', 'first'):
+            g = self.journal.submit('seat', parent+'-vision', 'gpu-0', 'vision', lifetime='execution')
+            children[parent] = self.journal.enqueue(g['id'], 'seat', 'vision',
+                {'operation':'chat'}, yield_grant_keys=(parent,))['id']
+        self.assertIsNone(self.journal.dispatch_next('gpu-0', permitted_model=lambda *_: False))
+        for index, (parent, gid) in enumerate((('first', a), ('second', b))):
+            self.assertEqual(self.dispatch()['execution']['id'], children[parent])
+            self.journal.finish(children[parent], {'answer':'vision'})
+            saved = self.journal.get(gid, 'seat')
+            self.assertEqual(saved['queue_order'], before[index])
+            self.assertEqual(saved['handoff_reason'], 'dependency_return')
+            resumed = self.journal.enqueue(gid, 'seat', 'resume', {'operation':'chat'})
+            self.assertEqual(self.dispatch()['execution']['id'], resumed['id'])
+            self.journal.finish(resumed['id'], {'answer':'done'})
+            self.journal.request_release(gid, 'seat')
+
     def test_admits_three_then_refills_without_the_original_primary(self):
         a, ax = self.enqueue('a')
         _, bx = self.enqueue('b')
