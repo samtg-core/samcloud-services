@@ -60,6 +60,7 @@ class ManagerCapacitySource:
         self.observed_residency = {}
         self.native_leases = {}
         self.observed_cold_reservations = {}
+        self.held_for_memory = set()  # (resource, model, lease) logged as waiting for host memory
         self.epoch = 0
         self.external = {}
         self.lock = asyncio.Lock()
@@ -547,20 +548,10 @@ class ManagerCapacitySource:
                             from .inference_reservation import (ReservationExceedsCapacity,
                                 SavedReservationEnded, matches_claim)
                             from .manager import LEASE_TTL
-                            if saved is None or saved['state'] not in ('queued','reserved'):
-                                # No reservation for bytes this host cannot hold.
-                                # When the registry has room but the host does
-                                # not, a grant would be active bytes nobody uses
-                                # until its TTL. The call waits here instead and
-                                # says so. A registry that is short queues the
-                                # request below: a place in line holds no bytes.
-                                early = cold_capacity(resource,required,
-                                    physical=physical, registry=registry, work_permitted=True,
-                                    locked_memory=locked_memory, exclusive=exclusive)
-                                if early['reason'] == 'physical_capacity':
-                                    journal.memory_wait(resource,model,required)
-                                    publish('unavailable','physical_capacity')
-                                    continue
+                            # Demand takes its place in the registry queue whatever
+                            # the host reads now: the queue is first come, first
+                            # served for every consumer, and a place in line holds
+                            # no bytes. The physical check below gates the load.
                             try:
                                 owned = await source_call(lambda:initial.stage(model,
                                     resource=resource, service_id=initial.service,
@@ -625,21 +616,28 @@ class ManagerCapacitySource:
                             reservation = await source_call(initial.snapshot,model)
                             if self.paused or epoch != self.epoch:
                                 return
+                        held = (resource, model,
+                                reservation['lease_id'] if reservation is not None else None)
                         if reservation is not None and reservation['state'] == 'reserved':
-                            # Promoted, never handed to a provider, and the
-                            # host cannot hold it: give the exact lease back
-                            # now. The check above keeps it from re-staging
-                            # until the memory is there.
-                            released_lease = await source_call(lambda:initial.release_unused(model))
-                            log.info(
-                                "Released unused cold reservation lease=%s resource=%s model=%s "
-                                "reason=%s required_mb=%s physical_usable_mb=%s registry_available_mb=%s",
-                                released_lease, resource, model, verdict['reason'],
-                                verdict['required_mb'], verdict['physical_usable_mb'],
-                                verdict['registry_available_mb'],
-                            )
-                            if self.paused or epoch != self.epoch:
-                                return
+                            # Granted, never handed to a provider, and the host
+                            # has not freed the bytes yet. Keep the grant: giving
+                            # it back would send this demand behind later
+                            # arrivals. The load waits here for the memory, and
+                            # the lease's own TTL bounds the wait. Memory held
+                            # outside any lease is the fault to fix, not this
+                            # demand's place in line.
+                            if held not in self.held_for_memory:
+                                self.held_for_memory.add(held)
+                                log.info(
+                                    "Holding granted reservation until host memory frees "
+                                    "lease=%s resource=%s model=%s required_mb=%s "
+                                    "physical_usable_mb=%s registry_available_mb=%s",
+                                    held[2], resource, model, verdict['required_mb'],
+                                    verdict['physical_usable_mb'], verdict['registry_available_mb'],
+                                )
+                        else:
+                            self.held_for_memory = {h for h in self.held_for_memory
+                                                    if h[:2] != (resource, model)}
                         if verdict['reason'] == 'physical_capacity':
                             journal.memory_wait(resource,model,required)
                         elif verdict['state'] == 'available':
