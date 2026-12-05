@@ -953,8 +953,9 @@ class Arbiter:
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
         if continuation is not None:
-            head = self._ready_grant(resource)
-            if ((head is not None and not policy.capacity_parallel) or continuation['active_execution'] or continuation['release_requested']
+            if not policy.capacity_parallel and self._ready_grant(resource) is not None:
+                return None
+            if (continuation['active_execution'] or continuation['release_requested']
                     or continuation['yield_requested'] or continuation['state'] != 'granted'):
                 return None
             if self.db.execute("SELECT 1 FROM dependency_continuations WHERE parent_grant_id=? "
@@ -984,11 +985,11 @@ class Arbiter:
         if not all(executions):
             return None
         placeholders = ','.join('?' for _ in executions)
-        rows = self.db.execute(f"""SELECT e.request FROM executions e WHERE
+        rows = self.db.execute(f"""SELECT json_extract(e.request, '$.operation') AS operation FROM executions e WHERE
             (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
             (SELECT 1 FROM dependency_continuations h WHERE h.execution_id=e.id AND h.phase!='closed')""",
             (*executions, head['id'])).fetchall()
-        if len(rows) != len(owners) + 1 or any(json.loads(row['request']).get('operation') != 'chat' for row in rows):
+        if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
         if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):
             return None
@@ -1011,17 +1012,19 @@ class Arbiter:
             owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
                                      "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
                                      (resource,)).fetchall()
+            policy = self.stint_policy
+            capacity_parallel = policy is not None and policy.capacity_parallel
             # Each dependent call inherits its own parent's place. Park idle
             # parents together before selecting a worker. This avoids two
             # held tool turns each waiting for the other lane to give way.
             # Dispatch below still checks the child's actual model permission.
-            if self.stint_policy and self.stint_policy.capacity_parallel and len(owners) > 1:
+            if capacity_parallel and len(owners) > 1:
                 for owner in owners[:]:
                     if (owner['state'] == 'granted' and owner['yield_requested']
                             and not owner['release_requested'] and not owner['active_execution']
                             and self._dispatch_dependency(owner, None, now) is not None):
                         owners.remove(owner)
-            if self.stint_policy and self.stint_policy.capacity_parallel and len(owners) > 1:
+            if capacity_parallel and len(owners) > 1:
                 for owner in owners[:]:
                     if owner['state'] != 'granted' or owner['active_execution'] or owner['release_requested']:
                         continue
@@ -1030,17 +1033,15 @@ class Arbiter:
                     if reason is not None:
                         self._handoff(owner, reason, now)
                         owners.remove(owner)
-            # Additional owners borrow capacity for one call. Clear a
-            # recovered idle borrower without disturbing the remaining owners.
+            # Recover idle borrowers unless an unfinished tool turn still holds that lane.
             for owner in owners[:]:
                 if (owner['parallel_slot'] and owner['state'] == 'granted'
                         and not owner['active_execution'] and not owner['release_requested']
-                        and not (self.stint_policy and self.stint_policy.capacity_parallel and self._held_tool_call(owner))):
+                        and not (capacity_parallel and self._held_tool_call(owner))):
                     self._handoff(owner, 'parallel_call_ended', now)
                     owners.remove(owner)
-            policy = self.stint_policy
             named_pair = policy is not None and policy.parallel_enabled and not policy.capacity_parallel
-            if policy and policy.capacity_parallel and len(owners) > 1:
+            if capacity_parallel and len(owners) > 1:
                 for incumbent in owners:
                     if self._held_tool_call(incumbent):
                         peers = [owner for owner in owners if owner['id'] != incumbent['id']]
@@ -1092,7 +1093,7 @@ class Arbiter:
             if grant is None:
                 return None
             item = self._start_queued_call(grant, slot, now)
-            if item is None and policy and policy.capacity_parallel and len(owners) == 1 and grant['id'] == owners[0]['id']:
+            if item is None and capacity_parallel and len(owners) == 1 and grant['id'] == owners[0]['id']:
                 candidate = self._parallel_candidate(owners, permitted_pair)
                 if candidate is not None and (permitted_model is None or permitted_model(resource, candidate['model']) is True):
                     return self._start_queued_call(candidate, 1, now)
@@ -1385,7 +1386,7 @@ class Arbiter:
             if (grant['parallel_slot'] and not released and not
                     (self.stint_policy and self.stint_policy.capacity_parallel and not failed
                      and self._ended_with_tool_calls(execution_id))):
-                # Parallel admission borrows the second slot for this call only.
+                # A one-call borrower has no pending tool continuation.
                 self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
             self._return_dependency(execution_id, now)
 
