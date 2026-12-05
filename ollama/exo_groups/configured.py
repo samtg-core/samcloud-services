@@ -116,7 +116,8 @@ class FleetConfiguration:
             raise ValueError('existing exact Slice journal and model catalogue required')
         self._configured = True
         credential = AttendedCredential()
-        plane = CoordinatorPlane(local.plan.owner_id, credential.header, transport=self.plane_transport)
+        plane = CoordinatorPlane(local.plan.owner_id, credential.header, model=local.plan.model_id,
+                                 transport=self.plane_transport)
         try:
             fleet = HostFleet(self.hosts, self.endpoints, plane, manifest=self.manifest,
                 parent=self.parent, journals=self.journals, transports=self.transports)

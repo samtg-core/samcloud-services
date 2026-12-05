@@ -65,7 +65,7 @@ class SharedQueueClient(unittest.TestCase):
                 store.stage('qwen', **args)
             with self.assertRaises(CapacityDeferred):
                 store.stage('qwen', **args)
-            client.request_lease.assert_called_once_with(resource_id='gpu', service_id='service',
+            client.request_lease.assert_called_once_with(resource_id='gpu', service_id='service', model='qwen',
                 memory_mb=100, ttl_seconds=9000, wait_s=5400)
             self.assertEqual(store.snapshot('qwen')['lease_id'], 'exact')
 
@@ -83,7 +83,7 @@ class SharedQueueClient(unittest.TestCase):
                 with self.assertRaises(CapacityDeferred):
                     store.stage('qwen',**args)
                 self.assertEqual(store.snapshot('qwen')['lease_id'],'exact')
-            self.assertEqual(self.calls,[{'ttl_seconds':3600,'service_id':'service',
+            self.assertEqual(self.calls,[{'ttl_seconds':3600,'service_id':'service','model':'qwen',
                                          'memory_mb':100,'wait':True}])
 
     def test_indefinite_setting_round_trip_and_strict_boolean(self):
