@@ -56,7 +56,7 @@ def registry_head(registry, *, service, owner, reservations, native_leases):
     ordinary rules. A reservation the registry already granted (`reserved`)
     must run first: refusing it is the head_wait deadlock of 4 Dec (aae2a3d),
     and so is any blocker the idle-release path cannot free (a foreign or
-    Ollama-resident lease, or any unsettled HOLD).
+    Ollama-resident lease, or an unsettled HOLD the head cannot fit beside).
     """
     if not isinstance(registry, dict):
         return None
@@ -72,9 +72,13 @@ def registry_head(registry, *, service, owner, reservations, native_leases):
     leases, unsettled = registry.get('leases'), registry.get('unsettled', [])
     if model is None or not isinstance(leases, list) or not isinstance(unsettled, list):
         return None
-    if unsettled:
-        # An expired-but-unsettled HOLD keeps its bytes until it settles;
-        # freeing our workers cannot admit the head before then.
+    if unsettled and (head.get('exclusive') or any(
+            not isinstance(row, dict) or row.get('exclusive') or type(row.get('memory_mb')) is not int
+            or row['memory_mb'] <= 0 for row in unsettled)):
+        # An expired-but-unsettled HOLD keeps its bytes until it settles. An
+        # exclusive head cannot be admitted before then, and an exclusive or
+        # unsized debt is not evidence a sized head fits. Well-formed shared
+        # debt is already charged in available_memory_mb, checked below.
         return None
     active = [row for row in leases if isinstance(row, dict) and row.get('status') == 'active']
     own = [row for row in active if row.get('service_id') == service and row.get('agent_id') == owner]

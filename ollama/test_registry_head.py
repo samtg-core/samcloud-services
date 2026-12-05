@@ -62,6 +62,22 @@ class RegistryHeadObservation(unittest.TestCase):
         self.assertIsNone(head(view([LANE_B], QUEUE, unsettled=[expired])))
         self.assertEqual(head(view([LANE_B], QUEUE)), E1)  # settled
 
+    def test_a_sized_head_fits_beside_small_shared_debt(self):
+        # 131,072 MiB pool: our worker 61,440, foreign unsettled shared debt 512 -> 69,120 available.
+        debt = dict(lease('lease_debt', service='other/svc', owner='user:5', mb=512), status='expired')
+        sized = [queued('lease_a', 1, mb=81920, exclusive=False)]
+        self.assertEqual(head(view([LANE_B], sized, available=69120, unsettled=[debt])), A)
+        big = [queued('lease_a', 1, mb=131072, exclusive=False)]
+        self.assertIsNone(head(view([LANE_B], big, available=69120, unsettled=[debt])))
+
+    def test_exclusive_or_unsized_debt_still_vetoes_a_sized_head(self):
+        sized = [queued('lease_a', 1, mb=8192, exclusive=False)]
+        exclusive_debt = dict(lease('lease_x', service='other/svc', owner='user:5', exclusive=True),
+                              status='expired')
+        unsized = {'id': 'lease_y', 'status': 'expired', 'service_id': 'other/svc'}
+        for debt in (exclusive_debt, unsized, 'garbage'):
+            self.assertIsNone(head(view([LANE_B], sized, available=69120, unsettled=[debt])))
+
     def test_a_blocker_the_idle_release_cannot_free_is_not_reported(self):
         # Our own Ollama-resident lease is not a native worker's.
         self.assertIsNone(head(view([LANE_B, lease('lease_ollama', mb=8192)], QUEUE)))

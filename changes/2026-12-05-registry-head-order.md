@@ -21,7 +21,10 @@
   and the registry grants the head.
 - No hint is given while any of our reservations is granted but unused, or
   while a blocker the idle release cannot free stands in the way: a foreign
-  holder, our own Ollama-resident model, or any expired-but-unsettled HOLD in
-  the registry's `unsettled` list. That is the shape of the aae2a3d
+  holder, our own Ollama-resident model, or an expired-but-unsettled HOLD in
+  the registry's `unsettled` list. Any such debt blocks a whole-device head
+  until it settles. A sized head is still reported when the debt is shared and
+  sized, because `available_memory_mb` already charges it; exclusive or
+  malformed debt blocks a sized head too. That is the shape of the aae2a3d
   deadlock, where the arbiter refused a reservation the registry had already
   granted.
