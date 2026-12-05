@@ -46,7 +46,7 @@ QUEUE = [queued('lease_e1', 1), queued('lease_a', 2, mb=61440, exclusive=False)]
 
 def head(registry, reservations=RESERVATIONS, natives=frozenset({'lease_b'})):
     return registry_head(registry, service=SVC, owner=OWNER, reservations=reservations,
-                         native_leases=natives)
+                         releasable_leases=natives)
 
 
 class RegistryHeadObservation(unittest.TestCase):
@@ -79,7 +79,8 @@ class RegistryHeadObservation(unittest.TestCase):
             self.assertIsNone(head(view([LANE_B], sized, available=69120, unsettled=[debt])))
 
     def test_a_blocker_the_idle_release_cannot_free_is_not_reported(self):
-        # Our own Ollama-resident lease is not a native worker's.
+        # An own lease outside the releasable set (here an Ollama lease the
+        # source did not name) is a blocker this gateway cannot prove it frees.
         self.assertIsNone(head(view([LANE_B, lease('lease_ollama', mb=8192)], QUEUE)))
 
     def test_a_granted_reservation_runs_first(self):

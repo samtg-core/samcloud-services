@@ -372,12 +372,14 @@ class Arbiter:
         """Capacity source: our model is first in the registry queue (or None).
 
         The registry grants strictly first come, first served. While our own
-        model is first there and only our resident native workers keep it out,
-        no other model's turn may start past its queued call: running turns
-        finish (every tool round included), then the device goes idle and the
-        idle-release path frees it. Turns placed before it still start. Keyed
-        to journal and registry order, with no priority exception and no timer
-        (ticket 1242; head_wait_seconds stays off on Obelisk after aae2a3d).
+        model is first there and only leases we can free keep it out (our
+        native workers', or our resident Ollama models'), no other model's
+        turn may start past its queued call: running turns finish (every tool
+        round included), then the device goes idle and the idle release or
+        the resource handoff frees it. Turns placed before it still start.
+        Keyed to journal and registry order, with no priority exception and
+        no timer (tickets 1242 and 1876; head_wait_seconds stays off on
+        Obelisk after aae2a3d).
         """
         required(resource)
         if model is None:
@@ -385,13 +387,37 @@ class Arbiter:
         else:
             self.registry_heads[resource] = required(model)
 
-    def _registry_head(self, resource):
-        model = self.registry_heads.get(resource)
+    def _registry_head(self, resource, model=None):
+        model = self.registry_heads.get(resource) if model is None else model
         if model is None:
             return None
         return self.db.execute("""SELECT g.* FROM grants g WHERE g.resource=? AND g.model=?
             AND g.state='queued' AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id
             AND e.state='queued') ORDER BY g.queue_order LIMIT 1""", (resource, model)).fetchone()
+
+    def registry_head_first(self, resource, model, models):
+        """Whether `model`'s queued call is placed before every waiting turn of `models`.
+
+        The capacity source asks this before releasing the resident `models`
+        for its registry head (ticket 1876). False when the head model has no
+        queued call, when a grant of `models` placed before it still has a
+        queued call, or when a parked turn placed before it keeps its place
+        (the head could not start past it anyway). Whether a turn holds the
+        device is turn_held's question, asked separately. Order only: no
+        priority and no timer.
+        """
+        head = self._registry_head(resource, required(model))
+        if head is None:
+            return False
+        names = sorted(set(models))
+        if names and self.db.execute(f"""SELECT 1 FROM grants g WHERE g.resource=?
+                AND g.model IN ({','.join('?' for _ in names)}) AND g.release_requested=0
+                AND g.state IN ('queued','granted') AND g.queue_order<? AND EXISTS
+                (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+                LIMIT 1""", (resource, *names, head['queue_order'])).fetchone():
+            return False
+        place = self._parked_place(resource)
+        return place is None or place >= head['queue_order']
 
     def _aged_head(self, resource, now):
         """The call that has waited past the head-of-line bound, if any.
