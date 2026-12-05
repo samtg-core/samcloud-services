@@ -21,6 +21,15 @@ class LocalSourceRefused(ValueError):
     """Known local ownership refusal, before an inference intent can be submitted."""
 
 
+class CallContentChanged(Conflict, LocalSourceRefused):
+    """A durable call boundary already holds different request content.
+
+    Raised before submission, and the same input refuses the same way on every
+    retry, so it is a local refusal as well as a Conflict (ticket 1259: Hermes
+    retried one for five minutes as a "Connection error").
+    """
+
+
 @dataclass(frozen=True)
 class CallKeys:
     grant_key: str
@@ -121,7 +130,7 @@ class IdentityStore:
         row = self.db.execute('SELECT key,digest FROM call_identity WHERE work_key=? AND boundary=?',
                               (grant, call_boundary)).fetchone()
         if row and row[1] != digest:
-            raise Conflict('persisted call boundary has different request content; reconcile before submitting')
+            raise CallContentChanged('persisted call boundary has different request content; reconcile before submitting')
         call = row[0] if row else uuid.uuid4().hex
         if row is None:
             self.db.execute('INSERT INTO call_identity(work_key,boundary,key,digest) VALUES(?,?,?,?)',
