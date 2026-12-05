@@ -639,15 +639,17 @@ class Arbiter:
         if parent['state'] != 'queued' or parent['handoff_reason'] != 'dependency_wait':
             self._close_parent_continuations(parent['id'])
             return
-        if self.db.execute("SELECT 1 FROM grants WHERE resource=? "
-                           "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchone():
-            # Capacity may have allowed unrelated work while a pre-provider
-            # child was deferred. Cancelling that child cannot preempt it.
+        another_owner = self.db.execute("SELECT 1 FROM grants WHERE resource=? "
+            "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchone()
+        if another_owner and not (self.stint_policy and self.stint_policy.capacity_parallel):
             self._close_parent_continuations(parent['id'])
             return
-        self.db.execute("UPDATE grants SET state='granted',queue_order=?,yield_requested=0,"
+        # When a peer still owns a lane, preserve the returning parent's
+        # place without claiming capacity or preempting that peer.
+        state = 'queued' if another_owner else 'granted'
+        self.db.execute("UPDATE grants SET state=?,queue_order=?,yield_requested=0,"
             "handoff_reason='dependency_return',idle_since=?,updated=? WHERE id=?",
-            (link['parent_queue_order'], now, now, parent['id']))
+            (state, link['parent_queue_order'], now, now, parent['id']))
         self.db.execute("UPDATE dependency_continuations SET phase='returned' WHERE execution_id=?",
                         (execution_id,))
 
@@ -902,18 +904,58 @@ class Arbiter:
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
             return self.execution(execution_id, owner)
 
+    def _handoff_reason(self, grant, now, model_permission, permitted_model):
+        resource = grant['resource']
+        reason = 'explicit_yield' if grant['yield_requested'] else None
+        if model_permission is False:
+            # Running/unknown work returned above. Only an idle
+            # preference can yield to another model's available fit.
+            reason = 'capacity_changed'
+        policy = self.stint_policy
+        if (reason is None and policy is not None and
+                grant['lifetime'] == 'work_session' and
+                self._ready_grant(resource, grant['id'],permitted_model) is not None):
+            if (policy.idle_grace_seconds is not None and grant['idle_since'] is not None
+                    and now - grant['idle_since'] >= policy.idle_grace_seconds):
+                reason = 'idle_grace'
+            elif (not self._has_return_credit(grant['id'])
+                    and policy.fairness_seconds is not None and grant['stint_started'] is not None
+                    and now - grant['stint_started'] >= policy.fairness_seconds):
+                reason = 'fair_share'
+        if (reason is None and self._aged_waiter(resource, grant, now)
+                and not self._has_return_credit(grant['id'])):
+            # Another call at equal or higher priority has waited past
+            # the bound while this turn kept the device: hand off
+            # between calls, whatever model either is on. A turn that
+            # never yields must not hold the device for ever (Obelisk,
+            # 4 Dec: one 90-minute lane-B turn kept a same-model owner
+            # waiting 87 min and lane A 37 min).
+            reason = 'head_wait'
+        return reason
+
+    def _held_tool_call(self, owner):
+        """The last dispatched chat still owns its turn while local tools run."""
+        if owner['state'] != 'granted' or owner['lifetime'] != 'work_session' or owner['active_execution']:
+            return None
+        last = self.db.execute("SELECT id,state FROM executions WHERE grant_id=? "
+                               "AND state!='queued' ORDER BY rowid DESC LIMIT 1", (owner['id'],)).fetchone()
+        if last and last['state'] == 'complete' and self._ended_with_tool_calls(last['id']):
+            return last['id']
+        return None
+
     def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
         policy = self.stint_policy
         if not policy or not policy.parallel_enabled or permitted_pair is None:
             return None
-        if any(owner['state'] != 'granted' or not owner['active_execution']
+        if any(owner['state'] != 'granted'
                or owner['release_requested'] or owner['yield_requested'] for owner in owners):
             return None
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
         if continuation is not None:
-            head = self._ready_grant(resource)
-            if (head is not None or continuation['active_execution'] or continuation['release_requested']
+            if not policy.capacity_parallel and self._ready_grant(resource) is not None:
+                return None
+            if (continuation['active_execution'] or continuation['release_requested']
                     or continuation['yield_requested'] or continuation['state'] != 'granted'):
                 return None
             if self.db.execute("SELECT 1 FROM dependency_continuations WHERE parent_grant_id=? "
@@ -938,12 +980,16 @@ class Arbiter:
         if not policy.capacity_parallel and not models <= set(policy.parallel_models):
             return None
         executions = [owner['active_execution'] for owner in owners]
+        if policy.capacity_parallel:
+            executions = [call or self._held_tool_call(owner) for owner, call in zip(owners, executions)]
+        if not all(executions):
+            return None
         placeholders = ','.join('?' for _ in executions)
-        rows = self.db.execute(f"""SELECT e.request FROM executions e WHERE
+        rows = self.db.execute(f"""SELECT json_extract(e.request, '$.operation') AS operation FROM executions e WHERE
             (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
             (SELECT 1 FROM dependency_continuations h WHERE h.execution_id=e.id AND h.phase!='closed')""",
             (*executions, head['id'])).fetchall()
-        if len(rows) != len(owners) + 1 or any(json.loads(row['request']).get('operation') != 'chat' for row in rows):
+        if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
         if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):
             return None
@@ -966,15 +1012,42 @@ class Arbiter:
             owners = self.db.execute("SELECT * FROM grants WHERE resource=? "
                                      "AND state IN ('granted','uncertain') ORDER BY parallel_slot",
                                      (resource,)).fetchall()
-            # Additional owners borrow capacity for one call. Clear a
-            # recovered idle borrower without disturbing the remaining owners.
+            policy = self.stint_policy
+            capacity_parallel = policy is not None and policy.capacity_parallel
+            # Each dependent call inherits its own parent's place. Park idle
+            # parents together before selecting a worker. This avoids two
+            # held tool turns each waiting for the other lane to give way.
+            # Dispatch below still checks the child's actual model permission.
+            if capacity_parallel and len(owners) > 1:
+                for owner in owners[:]:
+                    if (owner['state'] == 'granted' and owner['yield_requested']
+                            and not owner['release_requested'] and not owner['active_execution']
+                            and self._dispatch_dependency(owner, None, now) is not None):
+                        owners.remove(owner)
+            if capacity_parallel and len(owners) > 1:
+                for owner in owners[:]:
+                    if owner['state'] != 'granted' or owner['active_execution'] or owner['release_requested']:
+                        continue
+                    permission = True if permitted_model is None else permitted_model(resource, owner['model'])
+                    reason = self._handoff_reason(owner, now, permission, permitted_model)
+                    if reason is not None:
+                        self._handoff(owner, reason, now)
+                        owners.remove(owner)
+            # Recover idle borrowers unless an unfinished tool turn still holds that lane.
             for owner in owners[:]:
                 if (owner['parallel_slot'] and owner['state'] == 'granted'
-                        and not owner['active_execution'] and not owner['release_requested']):
+                        and not owner['active_execution'] and not owner['release_requested']
+                        and not (capacity_parallel and self._held_tool_call(owner))):
                     self._handoff(owner, 'parallel_call_ended', now)
                     owners.remove(owner)
-            policy = self.stint_policy
             named_pair = policy is not None and policy.parallel_enabled and not policy.capacity_parallel
+            if capacity_parallel and len(owners) > 1:
+                for incumbent in owners:
+                    if self._held_tool_call(incumbent):
+                        peers = [owner for owner in owners if owner['id'] != incumbent['id']]
+                        if (self._parallel_candidate(peers, permitted_pair, continuation=incumbent) is not None
+                                and (permitted_model is None or permitted_model(resource, incumbent['model']) is True)):
+                            return self._start_queued_call(incumbent, incumbent['parallel_slot'], now)
             if named_pair and len(owners) == 2:
                 primary = self._parallel_candidate(owners[1:], permitted_pair, continuation=owners[0])
                 if primary is None or (permitted_model is not None and
@@ -1000,35 +1073,9 @@ class Arbiter:
                 if dependent is not None:
                     grant, dependency_selected = dependent, True
             if grant is not None and not slot and not dependency_selected:
-                reason = 'explicit_yield' if grant['yield_requested'] else None
                 model_permission = (True if permitted_model is None else
                                     permitted_model(resource,grant['model']))
-                if model_permission is False:
-                    # Running/unknown work returned above. Only an idle
-                    # preference can yield to another model's available fit.
-                    reason = 'capacity_changed'
-                policy = self.stint_policy
-                if (reason is None and policy is not None and
-                        grant['lifetime'] == 'work_session' and
-                        self._ready_grant(resource, grant['id'],permitted_model) is not None):
-                    if (policy.idle_grace_seconds is not None and grant['idle_since'] is not None
-                            and now - grant['idle_since'] >= policy.idle_grace_seconds):
-                        reason = 'idle_grace'
-                    elif (not self.db.execute("SELECT 1 FROM dependency_continuations "
-                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()
-                            and policy.fairness_seconds is not None and grant['stint_started'] is not None
-                            and now - grant['stint_started'] >= policy.fairness_seconds):
-                        reason = 'fair_share'
-                if (reason is None and self._aged_waiter(resource, grant, now)
-                        and not self.db.execute("SELECT 1 FROM dependency_continuations "
-                            "WHERE parent_grant_id=? AND phase='returned'", (grant['id'],)).fetchone()):
-                    # Another call at equal or higher priority has waited past
-                    # the bound while this turn kept the device: hand off
-                    # between calls, whatever model either is on. A turn that
-                    # never yields must not hold the device for ever (Obelisk,
-                    # 4 Dec: one 90-minute lane-B turn kept a same-model owner
-                    # waiting 87 min and lane A 37 min).
-                    reason = 'head_wait'
+                reason = self._handoff_reason(grant, now, model_permission, permitted_model)
                 if reason is not None:
                     self._handoff(grant, reason, now)
                     grant = None
@@ -1045,7 +1092,12 @@ class Arbiter:
                     return None
             if grant is None:
                 return None
-            return self._start_queued_call(grant, slot, now)
+            item = self._start_queued_call(grant, slot, now)
+            if item is None and capacity_parallel and len(owners) == 1 and grant['id'] == owners[0]['id']:
+                candidate = self._parallel_candidate(owners, permitted_pair)
+                if candidate is not None and (permitted_model is None or permitted_model(resource, candidate['model']) is True):
+                    return self._start_queued_call(candidate, 1, now)
+            return item
 
     def _start_queued_call(self, grant, slot, now):
         call = self.db.execute("SELECT * FROM executions WHERE grant_id=? AND state='queued'",
@@ -1331,8 +1383,10 @@ class Arbiter:
                 idle_since=? WHERE id=?""",
                             ('released' if released else 'granted', now,
                              None if released else now, grant['id']))
-            if grant['parallel_slot'] and not released:
-                # Parallel admission borrows the second slot for this call only.
+            if (grant['parallel_slot'] and not released and not
+                    (self.stint_policy and self.stint_policy.capacity_parallel and not failed
+                     and self._ended_with_tool_calls(execution_id))):
+                # A one-call borrower has no pending tool continuation.
                 self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
             self._return_dependency(execution_id, now)
 

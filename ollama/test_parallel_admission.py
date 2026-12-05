@@ -124,6 +124,102 @@ class CapacityAdmission(unittest.TestCase):
     enqueue = ParallelAdmission.enqueue
     dispatch = ParallelAdmission.dispatch
 
+    def test_tool_wait_on_primary_allows_independent_ready_lane(self):
+        a, first = self.enqueue('a', 'a-turn')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        _, same_lane = self.enqueue('a', 'waiting-for-a')
+        _, independent = self.enqueue('b', 'b-turn')
+        self.assertIsNone(self.dispatch(None))
+        item = self.dispatch()
+        self.assertIsNotNone(item)
+        self.assertEqual(item['execution']['id'], independent)
+        self.assertEqual(self.journal.get(a, 'seat')['state'], 'granted')
+        self.assertEqual(self.journal.execution(same_lane, 'seat')['state'], 'queued')
+
+    def test_second_lane_keeps_turn_and_runs_continuation_past_same_lane_waiter(self):
+        _, first = self.enqueue('a', 'a-turn')
+        self.dispatch()
+        b, second = self.enqueue('b', 'b-turn')
+        self.dispatch()
+        _, waiting = self.enqueue('b', 'waiting-for-b')
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.assertEqual(self.journal.get(b, 'seat')['state'], 'granted')
+        self.assertIsNone(self.dispatch())
+        follow = self.journal.enqueue(b, 'seat', 'follow', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.assertEqual(self.journal.execution(first, 'seat')['state'], 'running')
+        self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
+
+    def test_registry_head_stops_new_lane_during_tool_wait(self):
+        a, first = self.enqueue('a', 'held')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.enqueue('whole-device', 'head')
+        self.enqueue('b', 'later')
+        self.journal.set_registry_head('gpu-0', 'whole-device')
+        permit = lambda _, a, b: b != 'whole-device'
+        self.assertIsNone(self.journal.dispatch_next('gpu-0', permitted_pair=permit))
+        self.assertEqual(self.journal.get(a, 'seat')['state'], 'granted')
+
+    def test_terminal_event_releases_exact_tool_borrower_for_waiter(self):
+        self.enqueue('a', 'a-turn')
+        self.dispatch()
+        b, second = self.enqueue('b', 'b-turn')
+        self.dispatch()
+        _, waiting = self.enqueue('b', 'later')
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        parked = self.journal.yield_by_key('seat', 'b-turn', 'call')
+        self.assertEqual(parked['state'], 'granted')
+        self.assertIsNone(self.dispatch())
+        self.journal.yield_by_key('seat', 'b-turn', 'call', terminal_turn=True)
+        self.assertEqual(self.dispatch()['execution']['id'], waiting)
+
+    def test_two_tool_dependencies_keep_each_parents_original_place(self):
+        a, ax = self.enqueue('a', 'first')
+        b, bx = self.enqueue('b', 'second')
+        self.dispatch()
+        self.dispatch()
+        tools = {'choices': [{'finish_reason': 'tool_calls'}]}
+        self.journal.finish(ax, tools)
+        self.journal.finish(bx, tools)
+        before = [self.journal.get(g, 'seat')['queue_order'] for g in (a, b)]
+        children = {}
+        for parent in ('second', 'first'):
+            g = self.journal.submit('seat', parent+'-vision', 'gpu-0', 'vision', lifetime='execution')
+            children[parent] = self.journal.enqueue(g['id'], 'seat', 'vision',
+                {'operation':'chat'}, yield_grant_keys=(parent,))['id']
+        self.assertIsNone(self.journal.dispatch_next('gpu-0', permitted_model=lambda *_: False))
+        for index, (parent, gid) in enumerate((('first', a), ('second', b))):
+            self.assertEqual(self.dispatch()['execution']['id'], children[parent])
+            self.journal.finish(children[parent], {'answer':'vision'})
+            saved = self.journal.get(gid, 'seat')
+            self.assertEqual(saved['queue_order'], before[index])
+            self.assertEqual(saved['handoff_reason'], 'dependency_return')
+            resumed = self.journal.enqueue(gid, 'seat', 'resume', {'operation':'chat'})
+            self.assertEqual(self.dispatch()['execution']['id'], resumed['id'])
+            self.journal.finish(resumed['id'], {'answer':'done'})
+            self.journal.request_release(gid, 'seat')
+
+    def test_restart_keeps_tool_turn_and_quarantines_unsettled_peer(self):
+        primary, first = self.enqueue('a', 'turn-a')
+        peer, second = self.enqueue('b', 'turn-b')
+        self.dispatch()
+        self.dispatch()
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        follow = self.journal.enqueue(peer, 'seat', 'continue', {'operation':'chat'})
+        path = self.journal.db.execute('PRAGMA database_list').fetchone()[2]
+        self.journal.close()
+        replacement = Arbiter(Path(path), stint_policy=StintPolicy(capacity_parallel=True))
+        self.addCleanup(replacement.close)
+        self.journal = replacement
+        replacement.quarantine_running()
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(replacement.get(primary, 'seat')['state'], 'uncertain')
+        self.assertEqual(replacement.get(peer, 'seat')['state'], 'granted')
+        self.assertEqual(replacement.execution(follow['id'], 'seat')['state'], 'queued')
+        self.assertEqual(replacement.execution(first, 'seat')['state'], 'uncertain')
+
     def test_admits_three_then_refills_without_the_original_primary(self):
         a, ax = self.enqueue('a')
         _, bx = self.enqueue('b')
@@ -289,6 +385,20 @@ class PairCapacityEvidence(unittest.TestCase):
         self.assertFalse(allowed())
         candidate.worker.binding.port = 18962
         process.returncode = 0
+        self.assertFalse(allowed())
+
+        # The owner may now be between calls on that same lease and worker.
+        process.returncode = None
+        incumbent.active.clear()
+        incumbent.resident = SimpleNamespace(lease='lease-1', binding=binding, execution='exec-1')
+        incumbent.resident_ready = lambda: True
+        source.last_model[first] = {'reason': 'native_worker_resident'}
+        source.native_leases[first] = ('lease-1', expiry, None)
+        self.assertTrue(allowed())
+        incumbent.resident.lease = 'replaced'
+        self.assertFalse(allowed())
+        incumbent.resident.lease = 'lease-1'
+        incumbent.resident_ready = lambda: False
         self.assertFalse(allowed())
 
     def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
