@@ -449,6 +449,18 @@ def _vm_stat() -> tuple[dict, int]:
     return pages, page_size
 
 
+def _pressure_normal() -> bool:
+    """True only when the kernel says memory pressure is normal (level 1)."""
+    try:
+        out = subprocess.run(
+            [_SYSCTL, "-n", "kern.memorystatus_vm_pressure_level"],
+            capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+    except Exception:
+        return False
+    return out == "1"
+
+
 def _total_mb() -> int:
     out = subprocess.run(
         [_SYSCTL, "-n", "hw.memsize"], capture_output=True, text=True,
@@ -553,6 +565,36 @@ CONTRACT_KEYS = (
 )
 
 
+# Memory compression frees part of the anonymous memory it squeezes. The credit
+# uses the compressor's own measured ratio, capped here, because pages it has
+# not touched yet are hot pages that compress worse than those it already holds.
+COMPRESSION_RATIO_CAP = 2.0
+
+
+def _compressible_mb(pages: dict, mb, device_inuse: int) -> int:
+    """MiB that macOS can free by compressing anonymous memory (task 1842).
+
+    On Slice on 4 Dec 2026 the check left out about 17 GB of agent sessions and
+    a VM that macOS compresses. It said 35.6 GB usable, and Qwen 4 Q4 then ran
+    at 41 GB with no swap growth. Sam, 5 Dec: "yes to count compressed".
+    Accelerator in-use memory is never counted: it is taken off the anonymous
+    total here, as well as off the file cache above. No compressor counters, a
+    ratio of 1 or less, or pressure other than normal gives no credit.
+    """
+    stored, occupied = pages.get("stored in compressor"), pages.get("occupied by compressor")
+    if "anonymous" not in pages or not stored or not occupied:
+        return 0
+    # Under warning or critical pressure the compressor is already losing; more
+    # admission would go to swap. Only a host at normal pressure gets credit.
+    if not _pressure_normal():
+        return 0
+    ratio = min(stored / occupied, COMPRESSION_RATIO_CAP)
+    if ratio <= 1:
+        return 0
+    anonymous = max(0, mb(pages["anonymous"]) - device_inuse)
+    return int(anonymous * (1 - 1 / ratio))
+
+
 def _collect_metal() -> dict:
     pages, page_size = _vm_stat()
     mb = lambda n: round(n * page_size / 1024 / 1024)
@@ -580,6 +622,7 @@ def _collect_metal() -> dict:
     # needs both counters: without them the old sum stands.
     if "file-backed" in pages and device_inuse is not None:
         reclaimable = mb(pages.get("free", 0) + pages["file-backed"]) - device_inuse
+        reclaimable += _compressible_mb(pages, mb, device_inuse)
         available = max(available, reclaimable)
     return {
         "memory_total_mb": _total_mb(),
