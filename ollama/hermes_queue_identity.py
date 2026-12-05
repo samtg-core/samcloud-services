@@ -31,6 +31,23 @@ class UnpersistedSource(LocalSourceRefused):
     pass
 
 
+# Hermes marks the rows of a length continuation (agent/turn_truncation.py
+# _continue_text): the cut-off assistant text and the "continue" user nudge.
+# Neither is in SessionDB while the continuation runs. Ticket 1259: without
+# these, every continuation request was refused before submission.
+CONTINUATION_MARKERS = {'assistant': '_length_continuation_fragment',
+                        'user': '_length_continuation_nudge'}
+
+
+def continuation_part(message):
+    """Digest of one marked, unpersisted continuation row, or None if it is not one."""
+    marker = CONTINUATION_MARKERS.get(message.get('role'))
+    if marker is None or message.get(marker) is not True:
+        return None
+    visible = {key: value for key, value in message.items() if not key.startswith('_')}
+    return ('continuation', message['role'], hashlib.sha256(encoded(visible).encode()).hexdigest())
+
+
 @dataclass(frozen=True)
 class HeldSource:
     scope: str
@@ -38,6 +55,9 @@ class HeldSource:
     rows: tuple[int, ...]
     turn_id: str = ''
     api_request_id: str = ''
+    # Transcript order with marked continuation rows in place; empty when every
+    # row is persisted, which keeps the 'rows:' boundary of every earlier call.
+    parts: tuple = ()
 
     def __post_init__(self):
         required(self.scope)
@@ -49,6 +69,8 @@ class HeldSource:
         if not isinstance(self.rows, tuple) or not self.rows or any(
                 type(row) is not int or row <= 0 for row in self.rows):
             raise ValueError('held source requires persisted positive row IDs')
+        if self.parts and (self.purpose != 'main' or not self.turn_id or not self.api_request_id):
+            raise ValueError('a length continuation needs an exact foreground API boundary')
 
     @classmethod
     def capture(cls, profile_scope, session_id, purpose, messages, *, turn_id='', api_request_id=''):
@@ -56,7 +78,8 @@ class HeldSource:
             required(identifier)
         if not isinstance(messages, list):
             raise ValueError('held transcript must be a list')
-        rows = []
+        exact = purpose == 'main' and bool(turn_id) and bool(api_request_id)
+        rows, parts, continued = [], [], False
         for message in messages:
             if not isinstance(message, dict):
                 raise ValueError('held transcript has an invalid message')
@@ -64,17 +87,32 @@ class HeldSource:
                 continue
             row = message.get('_row_id')
             if row is None:
-                raise UnpersistedSource('held transcript contains an unpersisted message')
+                part = continuation_part(message) if exact else None
+                if part is None:
+                    raise UnpersistedSource('held transcript contains an unpersisted message')
+                parts.append(part)
+                continued = True
+                continue
             if type(row) is not int or row <= 0:
                 raise ValueError('held transcript contains an invalid persisted row ID')
             rows.append(row)
+            parts.append(row)
         if not rows:
             raise ValueError('held transcript has no persisted source rows')
         scope = 'hermes:' + hashlib.sha256(encoded([profile_scope, session_id]).encode()).hexdigest()
-        return cls(scope, purpose, tuple(rows), turn_id, api_request_id)
+        return cls(scope, purpose, tuple(rows), turn_id, api_request_id,
+                   tuple(parts) if continued else ())
+
+    def call_boundary(self):
+        if not self.parts:
+            return 'rows:' + hashlib.sha256(encoded(self.rows).encode()).hexdigest()
+        # Scoped to the API request: a continuation is a new call, and Hermes
+        # gives each one its own api_request_id. Its own retries reattach.
+        return 'continuation:' + hashlib.sha256(encoded(
+            [self.turn_id, self.api_request_id, list(self.parts)]).encode()).hexdigest()
 
     def bind(self, path, request):
-        boundary = 'rows:' + hashlib.sha256(encoded(self.rows).encode()).hexdigest()
+        boundary = self.call_boundary()
         store = IdentityStore(path)
         try:
             return store.bind_execution(self.scope, self.purpose, boundary, request)
@@ -93,7 +131,7 @@ class HeldSource:
             raise ValueError('conversation stints require an owning main source')
         model = required(request.get('model'))
         work = 'conversation-stint:' + hashlib.sha256(encoded([self.purpose, model]).encode()).hexdigest()
-        boundary = 'rows:' + hashlib.sha256(encoded(self.rows).encode()).hexdigest()
+        boundary = self.call_boundary()
         store = IdentityStore(path)
         try:
             keys = store.bind(self.scope, work, boundary, request)
