@@ -26,8 +26,9 @@ def lease(id, *, service=SVC, owner=OWNER, mb=61440, exclusive=False, status='ac
             'exclusive': int(exclusive), 'status': status}
 
 
-def view(leases, queue, available=19632):
-    return {'leases': leases, 'queue': queue, 'available_memory_mb': available}
+def view(leases, queue, available=19632, unsettled=()):
+    return {'leases': leases, 'queue': queue, 'available_memory_mb': available,
+            'unsettled': list(unsettled)}
 
 
 def queued(lease_id, position, *, service=SVC, owner=OWNER, mb=None, exclusive=True):
@@ -54,6 +55,12 @@ class RegistryHeadObservation(unittest.TestCase):
 
     def test_only_our_native_worker_blocks_the_exclusive_head(self):
         self.assertEqual(head(view([LANE_B], QUEUE)), E1)
+
+    def test_pumpkin_expiring_under_hold_blocks_until_it_settles(self):
+        # Expired but unsettled: the registry lists it in `unsettled`, not as active.
+        expired = dict(PUMPKIN, status='expired')
+        self.assertIsNone(head(view([LANE_B], QUEUE, unsettled=[expired])))
+        self.assertEqual(head(view([LANE_B], QUEUE)), E1)  # settled
 
     def test_a_blocker_the_idle_release_cannot_free_is_not_reported(self):
         # Our own Ollama-resident lease is not a native worker's.
@@ -205,15 +212,100 @@ class RegistryHeadOrder(unittest.TestCase):
         self.a.set_registry_head('gpu', E1)
         self.assertEqual(self.dispatch()['execution']['id'], first['id'])
 
-    def test_a_higher_priority_model_may_still_pass(self):
-        self.a.close()
-        self.a = Arbiter(Path(self.temp.name) / 'q2.sqlite',
-                         stint_policy=StintPolicy(capacity_parallel=True, priority={E1: 'low'}))
+    def test_a_turn_placed_before_the_registry_head_still_starts(self):
+        _, early = self.call('creative', B, 'c1')
         self.call('eval', E1, 'e1')
         self.a.set_registry_head('gpu', E1)
-        _, call = self.call('creative', B, 'c1')
-        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.assertEqual(self.dispatch()['execution']['id'], early['id'])
 
+    def test_a_later_turn_does_not_pass_even_with_a_higher_rank(self):
+        self.a.close()
+        self.a = Arbiter(Path(self.temp.name) / 'q2.sqlite',
+                         stint_policy=StintPolicy(capacity_parallel=True, priority={B: 'high'}))
+        self.call('eval', E1, 'e1')
+        self.a.set_registry_head('gpu', E1)
+        _, later = self.call('creative', B, 'c1')
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(self.a.execution(later['id'], 'creative')['state'], 'queued')
+
+    def test_an_incumbent_tool_continuation_keeps_its_turn_whatever_its_order(self):
+        _, e1 = self.call('eval', E1, 'e1')
+        grant, first = self.call('creative', B, 'c1')  # placed after E1
+        self.assertEqual(self.dispatch()['execution']['id'], first['id'])  # no head yet
+        self.a.finish(first['id'], {'answer': 'tool call'})
+        self.a.set_registry_head('gpu', E1)
+        follow = self.a.enqueue(grant['id'], 'creative', 'c2', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+
+
+class HandoffWiring(unittest.TestCase):
+    """Turn end -> idle release request -> registry grants E1 -> next refresh clears the fence."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.a = Arbiter(Path(self.temp.name) / 'queue.sqlite',
+                         stint_policy=StintPolicy(capacity_parallel=True))
+        self.resident = B
+        self.released = []
+        self.lifecycle = SimpleNamespace(resident=SimpleNamespace(lease='lease_b'), active={},
+                                         request_release=self.released.append)
+        journal = self.a
+        self.source = SimpleNamespace(
+            runtime=SimpleNamespace(queue=SimpleNamespace(supervisor=SimpleNamespace(journal=journal)),
+                                    manager=SimpleNamespace(initial_reservations=SimpleNamespace(
+                                        service=SVC, owner=OWNER, snapshot=lambda m: self.reservations.get(m))),
+                                    settings=SimpleNamespace(models={E1: 'gpu', B: 'gpu'})),
+            registry_views={}, native_lifecycles=lambda resource: [(B, self.lifecycle)],
+            turn_hold=lambda resource: journal.turn_held(resource),
+            last_model={('gpu', E1): {'state': 'unavailable', 'reason': 'registry_queued'}})
+        self.reservations = {E1: {'lease_id': 'lease_e1', 'state': 'queued'},
+                             B: {'lease_id': 'lease_b', 'state': 'handed_off'}}
+
+    def tearDown(self):
+        self.a.close()
+        self.temp.cleanup()
+
+    def refresh(self, registry):
+        self.source.registry_views = {'gpu': registry}
+        ManagerCapacitySource.publish_registry_head(self.source, 'gpu')
+        ManagerCapacitySource.release_idle_for_blocked_demand(self.source, 'gpu')
+
+    def dispatch(self):
+        return self.a.dispatch_next('gpu', permitted_model=lambda r, m: m == self.resident,
+                                    permitted_pair=lambda *_: True)
+
+    def call(self, owner, model, key):
+        grant = self.a.submit(owner, f'{owner}/{model}', 'gpu', model)
+        return grant, self.a.enqueue(grant['id'], owner, key, {'operation': 'chat'})
+
+    def test_pumpkin_release_mid_tool_wait_then_turn_end_hands_e1_the_device(self):
+        _, e1 = self.call('eval', E1, 'e1')
+        grant, first = self.call('creative', B, 'c1')
+        self.assertEqual(self.dispatch()['execution']['id'], first['id'])
+        self.a.finish(first['id'], {'answer': 'tool call'})
+        _, later = self.call('producer', B, 'p1')
+
+        self.refresh(view([PUMPKIN, LANE_B], QUEUE))  # pumpkin still holds: backfill allowed
+        self.assertEqual(self.a.registry_heads, {})
+        self.refresh(view([LANE_B], QUEUE))  # pumpkin released, lane B mid-turn
+        self.assertEqual(self.a.registry_heads, {'gpu': E1})
+        self.assertEqual(self.released, [])  # the turn holds: no release mid-turn
+
+        follow = self.a.enqueue(grant['id'], 'creative', 'c2', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.a.finish(follow['id'], {'answer': 'done'})
+        self.a.request_yield(grant['id'], 'creative')
+        self.assertIsNone(self.dispatch())  # the later lane-B turn does not start
+        self.refresh(view([LANE_B], QUEUE))
+        self.assertEqual(self.released, ['capacity_for_other_model'])
+
+        # The worker stops; the registry grants E1; the next refresh lifts the fence.
+        self.lifecycle.resident, self.resident = None, E1
+        self.reservations[E1] = {'lease_id': 'lease_e1', 'state': 'reserved'}
+        self.refresh(view([lease('lease_e1', exclusive=True)], []))
+        self.assertEqual(self.a.registry_heads, {})
+        self.assertEqual(self.dispatch()['execution']['id'], e1['id'])
+        self.assertEqual(self.a.execution(later['id'], 'producer')['state'], 'queued')
 
 if __name__ == '__main__':
     unittest.main()

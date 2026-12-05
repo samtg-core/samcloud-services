@@ -375,7 +375,8 @@ class Arbiter:
         model is first there and only our resident native workers keep it out,
         no other model's turn may start past its queued call: running turns
         finish (every tool round included), then the device goes idle and the
-        idle-release path frees it. Keyed to registry order, not a timer
+        idle-release path frees it. Turns placed before it still start. Keyed
+        to journal and registry order, with no priority exception and no timer
         (ticket 1242; head_wait_seconds stays off on Obelisk after aae2a3d).
         """
         required(resource)
@@ -395,16 +396,10 @@ class Arbiter:
     def _aged_head(self, resource, now):
         """The call that has waited past the head-of-line bound, if any.
 
-        The registry head, when the capacity source reports one with a queued
-        call here, is returned first and without waiting for any bound.
-
         The oldest-placed grant with a queued call among the highest waiting
         priority. Returned only once that call has waited head_wait_seconds;
         the caller then refuses to start another model's turn past it.
         """
-        head = self._registry_head(resource)
-        if head is not None:
-            return head
         policy = self.stint_policy
         if policy is None or policy.head_wait_seconds is None:
             return None
@@ -434,10 +429,19 @@ class Arbiter:
 
     def _passes_aged_head(self, candidate, aged):
         """Whether starting `candidate` would pass a head that has waited too long."""
-        rank = self.stint_policy.rank if self.stint_policy is not None else (lambda model: 1)
         return (aged is not None and candidate is not None and candidate['id'] != aged['id']
                 and candidate['model'] != aged['model']
-                and rank(candidate['model']) <= rank(aged['model']))
+                and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
+
+    def _passes_registry_head(self, resource, candidate):
+        """Whether starting `candidate` would start a turn placed after the registry head.
+
+        Order only: no priority exception and no timer. A turn placed before
+        the head, and the head's own model, are never held back.
+        """
+        head = self._registry_head(resource)
+        return (head is not None and candidate is not None and candidate['model'] != head['model']
+                and candidate['queue_order'] > head['queue_order'])
 
     def _parked_cutoff(self, now=None):
         grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
@@ -900,6 +904,8 @@ class Arbiter:
             aged = self._aged_head(resource, time.time())
             if aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged):
                 return None
+            if self._passes_registry_head(resource, head):
+                return None
         if head is None or head['model'] in active_models or head['release_requested']:
             return None
         models = active_models | {head['model']}
@@ -1006,7 +1012,8 @@ class Arbiter:
                     return None
             if grant is None:
                 grant = self._ready_grant(resource,permitted_model=permitted_model)
-                if self._passes_aged_head(grant, self._aged_head(resource, now)):
+                if (self._passes_aged_head(grant, self._aged_head(resource, now))
+                        or self._passes_registry_head(resource, grant)):
                     # Leave the device idle so the resident can be evicted for
                     # the head, instead of letting another turn pass it again.
                     return None

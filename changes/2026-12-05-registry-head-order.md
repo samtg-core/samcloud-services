@@ -13,13 +13,15 @@
   the only leases in its way are our own native workers' (resident or
   mid-turn), it tells the arbiter (`Registry head resource=… model=…` in the
   log). Otherwise it tells the arbiter nothing.
-- While that holds, the arbiter starts no other model's turn past that
-  model's queued call. A running turn keeps its grant through every tool
-  round and finishes. At its end nothing holds the device, the existing idle
-  release frees the worker, and the registry grants the head. There is no
-  timer. A higher-priority model may still pass, as before.
+- While that holds, the arbiter starts no other model's turn placed after
+  that model's queued call. The rule is journal order only: there is no
+  priority exception and no timer. A turn placed before it still starts. A
+  running turn keeps its grant through every tool round and finishes. At its
+  end nothing holds the device, the existing idle release frees the worker,
+  and the registry grants the head.
 - No hint is given while any of our reservations is granted but unused, or
-  while a lease the idle release cannot free (a foreign holder, our own
-  Ollama-resident model) stands in the way. That is the shape of the aae2a3d
+  while a blocker the idle release cannot free stands in the way: a foreign
+  holder, our own Ollama-resident model, or any expired-but-unsettled HOLD in
+  the registry's `unsettled` list. That is the shape of the aae2a3d
   deadlock, where the arbiter refused a reservation the registry had already
   granted.
