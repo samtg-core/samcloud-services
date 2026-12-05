@@ -1312,7 +1312,7 @@ class Arbiter:
         the note reports the last confirmed wait until a fresh observation
         for the model updates it or dispatch clears it.
 
-        holders=None: the host cannot free the memory. A list: the registry is
+        holders=None: the host has not freed the memory yet. A list: the registry is
         short, and the model's lease waits in the resource queue. holders are
         labels for the active leases (such as 'svc (32768 MB)'); ahead labels
         the queued requests in front of it (such as 'svc (exclusive)'). Each is
@@ -1335,8 +1335,8 @@ class Arbiter:
         if required_mb is None:
             reason = None
         elif holders is None:
-            reason = (f'{self.MEMORY_WAIT}: needs {required_mb} MB this host cannot free yet; '
-                      'no reservation is held while it waits')
+            reason = (f'{self.MEMORY_WAIT}: needs {required_mb} MB this host has not freed yet; '
+                      'the model keeps its place in the resource queue while it waits')
         else:
             why = []
             if holders:

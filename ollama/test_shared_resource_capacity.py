@@ -125,10 +125,6 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.manager.ollama.memory_estimate_mb = lambda _: 20000
         self.runtime.residency_actor.store.exclusive_budgets = dict(settings.reservation_mb)
         self.demand()
-        await self.source.refresh(self.physical)
-        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'physical_capacity')
-        self.assertEqual(self.requests, [])
-        self.physical['memory_available_mb'] = 40000
         peer = self.unity()
         await self.source.refresh(self.physical)
         self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'registry_queued')
@@ -137,6 +133,11 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('memory_mb', self.requests[0])
         peer['status'] = 'released'
         self.rows[-1]['status'] = 'active'
+        await self.source.refresh(self.physical)  # granted; the host has not freed it yet
+        self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'physical_capacity')
+        self.assertEqual(self.rows[-1]['status'], 'active')
+        self.assertEqual(len(self.requests), 1)
+        self.physical['memory_available_mb'] = 40000
         await self.source.refresh(self.physical)
         self.assertEqual(self.source.last_model['gpu','qwen']['reason'], 'cold_fit')
         lease = self.initial.reserve('qwen', resource='gpu', service_id='model-service',
@@ -449,17 +450,18 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.initial.snapshot('qwen')['lease_id'])
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
 
-    async def test_host_misfit_takes_no_lease_and_names_the_wait(self):
+    async def test_host_misfit_queues_in_order_and_holds_its_grant(self):
         call=self.queued_call()
         self.physical['memory_available_mb']=50  # registry has room, host does not
         await self.source.refresh(self.physical)
-        self.assertEqual(self.requests,[])
-        self.assertIsNone(self.initial.snapshot('qwen'))
+        self.assertEqual(len(self.requests),1)  # it takes its place in line now
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'reserved')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
         self.assertEqual(self.source.last_model['gpu','qwen']['reason'],'physical_capacity')
-        self.assertTrue(self.wait_reason(call).startswith('waiting for memory: needs 100 MB'))
+        self.assertEqual(self.wait_reason(call),'waiting for memory: needs 100 MB this host has '
+            'not freed yet; the model keeps its place in the resource queue while it waits')
         await self.source.refresh(self.physical)
-        self.assertEqual(self.requests,[])  # waiting re-asks nothing
+        self.assertEqual(len(self.requests),1)  # waiting re-asks nothing
         self.physical['memory_available_mb']=20000
         await self.source.refresh(self.physical)
         self.assertEqual(len(self.requests),1)
@@ -484,9 +486,9 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.capacity.permitted('gpu'))
         self.assertFalse(self.source.permitted_model('gpu','qwen'))
         self.assertEqual(self.wait_reason(call), reason)
-        self.assertEqual(self.requests, [])
+        self.assertEqual(len(self.requests), 1)  # qwen's one place in line, nothing more
 
-    async def test_promoted_reservation_the_host_cannot_hold_is_given_back(self):
+    async def test_promoted_reservation_keeps_its_grant_until_the_host_frees_memory(self):
         unity=self.unity()
         call=self.queued_call()
         await self.source.refresh(self.physical)
@@ -494,21 +496,22 @@ class SharedResourceCapacity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.last_model['gpu','qwen']['reason'],'registry_queued')
         unity['status']='released'
         self.rows[-1]['status']='active'
-        self.physical['memory_available_mb']=50
+        self.physical['memory_available_mb']=50  # the previous holder's bytes not yet free
         with self.assertLogs(ManagerCapacitySource.__module__, level='INFO') as receipt:
             await self.source.refresh(self.physical)
-        self.assertEqual(len(receipt.output), 1)
-        self.assertIn(f"lease={self.rows[-1]['id']} resource=gpu model=qwen", receipt.output[0])
-        self.assertIn('reason=physical_capacity required_mb=100', receipt.output[0])
-        self.assertEqual(self.rows[-1]['status'],'released')
-        self.assertEqual(self.initial.snapshot('qwen')['state'],'retired')
+            await self.source.refresh(self.physical)
+        held=[line for line in receipt.output if 'Holding granted reservation' in line]
+        self.assertEqual(len(held), 1)  # said once, not every refresh
+        self.assertIn(f"lease={self.rows[-1]['id']} resource=gpu model=qwen", held[0])
+        self.assertIn('required_mb=100', held[0])
+        self.assertEqual(self.rows[-1]['status'],'active')  # never given back
+        self.assertEqual(self.initial.snapshot('qwen')['state'],'reserved')
         self.assertFalse(self.runtime.capacity.permitted('gpu'))
         self.assertTrue(self.wait_reason(call).startswith('waiting for memory'))
-        await self.source.refresh(self.physical)
-        self.assertEqual(len(self.requests),1)  # no re-stage while the host is short
+        self.assertEqual(len(self.requests),1)  # no new lease, no new place in line
         self.physical['memory_available_mb']=20000
         await self.source.refresh(self.physical)
-        self.assertEqual(len(self.requests),2)
+        self.assertEqual(len(self.requests),1)
         self.assertTrue(self.runtime.capacity.permitted('gpu'))
         self.assertIsNone(self.wait_reason(call))
 
