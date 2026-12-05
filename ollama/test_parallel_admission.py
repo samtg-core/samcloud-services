@@ -201,6 +201,25 @@ class CapacityAdmission(unittest.TestCase):
             self.journal.finish(resumed['id'], {'answer':'done'})
             self.journal.request_release(gid, 'seat')
 
+    def test_restart_keeps_tool_turn_and_quarantines_unsettled_peer(self):
+        primary, first = self.enqueue('a', 'turn-a')
+        peer, second = self.enqueue('b', 'turn-b')
+        self.dispatch()
+        self.dispatch()
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        follow = self.journal.enqueue(peer, 'seat', 'continue', {'operation':'chat'})
+        path = self.journal.db.execute('PRAGMA database_list').fetchone()[2]
+        self.journal.close()
+        replacement = Arbiter(Path(path), stint_policy=StintPolicy(capacity_parallel=True))
+        self.addCleanup(replacement.close)
+        self.journal = replacement
+        replacement.quarantine_running()
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(replacement.get(primary, 'seat')['state'], 'uncertain')
+        self.assertEqual(replacement.get(peer, 'seat')['state'], 'granted')
+        self.assertEqual(replacement.execution(follow['id'], 'seat')['state'], 'queued')
+        self.assertEqual(replacement.execution(first, 'seat')['state'], 'uncertain')
+
     def test_admits_three_then_refills_without_the_original_primary(self):
         a, ax = self.enqueue('a')
         _, bx = self.enqueue('b')
