@@ -183,6 +183,25 @@ class LifecycleOutbox(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await relay_once(DurableConsumer(http), reopened), -1)
         self.assertEqual(reopened.pending_events(), [event])
 
+    async def test_legacy_holder_cannot_consume_a_siblings_terminal_receipt(self):
+        self.turn(api='origin')
+        self.host.dependency_wait('session', 'turn', 'origin', 'tool')
+        self.host.confirm_terminal_turn('session', 'turn')
+        store = IdentityStore(self.path)
+        try:
+            first, = store.pending_events(limit=1)
+            terminal, = store.pending_events(limit=1, after=first['cursor'])
+            self.assertFalse(first['terminal_turn'])
+            self.assertTrue(terminal['terminal_turn'])
+            self.assertEqual(store.pending_events(after=terminal['cursor']), [])
+            legacy_rows = store.db.execute(
+                "SELECT id FROM lifecycle_outbox WHERE state='pending'").fetchall()
+            self.assertEqual(legacy_rows, [(first['id'],)])
+            store.acknowledge_event(first, 'accepted')
+            self.assertEqual(store.pending_events(), [terminal])
+        finally:
+            store.close()
+
     async def test_exact_native_turn_and_reopen_preserve_pending_event_without_text(self):
         first = self.turn()
         sibling = self.turn('sibling', 'turn')
