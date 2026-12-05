@@ -84,6 +84,27 @@ MMAP_INUSE_MB = 96 * 1024
 PRESSURE = vm(free=2 * GIB, active=70 * GIB, inactive=20 * GIB, speculative=1 * GIB,
               wired=6 * GIB, file_backed=6 * GIB, anonymous=85 * GIB, compressor=25 * GIB)
 
+# Recorded on Slice (claude-services-slice, 64 GiB), 2026-12-05 03:37 UTC:
+# agent sessions and the claude-containers VM, no model loaded.
+SLICE_20261205 = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                              761940.
+Pages active:                           1405122.
+Pages inactive:                         1475743.
+Pages speculative:                        41166.
+Pages throttled:                              0.
+Pages wired down:                        199744.
+Pages purgeable:                           3561.
+File-backed pages:                      1496013.
+Anonymous pages:                        1426018.
+Pages stored in compressor:              793088.
+Pages occupied by compressor:            254098.
+"""
+SLICE_INUSE_MB = 422        # ioreg "In use system memory", same minute
+SLICE_TOTAL = 64 * 1024 ** 3
+
+# (c') Real pressure with the compressor counters present: no credit unless normal.
+PRESSURE_STORED = PRESSURE + "Pages stored in compressor:              %d.\n" % (50 * GIB)
+
 failures, checks = [], 0
 
 
@@ -95,12 +116,17 @@ def check(cond, msg):
         failures.append(msg)
 
 
-def reading(vm_stat_out, inuse_mb):
+def reading(vm_stat_out, inuse_mb, pressure_level=None, total_bytes=128 * 1024 ** 3):
     real_run, accel, load = subprocess.run, capacity._accel_stats, capacity._load_avg
 
     def fake_run(args, **kw):
-        out = vm_stat_out if args[0] == capacity._VM_STAT else (
-            str(128 * 1024 ** 3) if args[0] == capacity._SYSCTL else '')
+        if args[0] == capacity._SYSCTL and 'kern.memorystatus_vm_pressure_level' in args:
+            if pressure_level is None:
+                raise subprocess.CalledProcessError(1, args)
+            out = str(pressure_level)
+        else:
+            out = vm_stat_out if args[0] == capacity._VM_STAT else (
+                str(total_bytes) if args[0] == capacity._SYSCTL else '')
         return subprocess.CompletedProcess(args, 0, stdout=out, stderr='')
     capacity.subprocess.run = fake_run
     capacity._accel_stats = lambda: (0.0, inuse_mb)
@@ -162,6 +188,30 @@ def main():
           f"at 0.90 the same reading refuses q6_k (usable {usable})")
     ok, usable = fits_at(108544, a, 0.95, 10000)
     check(not ok and usable == a - 10000, f"a 10,000 MiB headroom wins over the fraction (usable {usable})")
+
+    print("(e) Slice: compressible anonymous memory counts at normal pressure (task 1842)")
+    base = mb(761940 + 1496013) - SLICE_INUSE_MB
+    gain = int((mb(1426018) - SLICE_INUSE_MB) * (1 - 1 / 2.0))   # measured 3.12, capped at 2
+    r = reading(SLICE_20261205, SLICE_INUSE_MB, pressure_level=1, total_bytes=SLICE_TOTAL)
+    check(r["memory_available_mb"] == base + gain,
+          f"available = free + file-backed - in-use + half the anonymous = {base + gain} ({r['memory_available_mb']})")
+    old_e = mb(761940 + 1475743 + 41166)
+    check(old_e == 35607 and r["memory_available_mb"] > 45000,
+          f"the old check said {old_e}; the same Slice now reads {r['memory_available_mb']}")
+    ok, usable = fits_at(41 * 1024, r["memory_available_mb"], 0.95, 1024)
+    check(ok, f"Qwen 4 Q4 at 524K (41 GB measured, no swap growth) fits (usable {usable})")
+    ok, _ = fits_at(41 * 1024, old_e, 0.95, 1024)
+    check(not ok, "the old reading refused it")
+    for level in (2, 4, None):
+        r = reading(SLICE_20261205, SLICE_INUSE_MB, pressure_level=level, total_bytes=SLICE_TOTAL)
+        check(r["memory_available_mb"] == max(old_e, base),
+              f"pressure level {level}: no compression credit ({r['memory_available_mb']})")
+    r = reading(PRESSURE_STORED, 2048, pressure_level=4)
+    check(r["memory_available_mb"] == mb(2 * GIB + 20 * GIB + 1 * GIB),
+          f"real pressure with a full compressor: no credit ({r['memory_available_mb']})")
+    r = reading(MMAP_RESIDENT, MMAP_INUSE_MB, pressure_level=1)
+    check(r["memory_available_mb"] <= mb(12 * GIB),
+          "a resident model's weights are still never counted at normal pressure")
 
     print("fallbacks")
     r = reading(NO_FILE_BACKED, IDLE_INUSE_MB)
