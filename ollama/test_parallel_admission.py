@@ -151,6 +151,30 @@ class CapacityAdmission(unittest.TestCase):
         self.assertEqual(self.journal.execution(first, 'seat')['state'], 'running')
         self.assertEqual(self.journal.execution(waiting, 'seat')['state'], 'queued')
 
+    def test_registry_head_stops_new_lane_during_tool_wait(self):
+        a, first = self.enqueue('a', 'held')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.enqueue('whole-device', 'head')
+        self.enqueue('b', 'later')
+        self.journal.set_registry_head('gpu-0', 'whole-device')
+        permit = lambda _, a, b: b != 'whole-device'
+        self.assertIsNone(self.journal.dispatch_next('gpu-0', permitted_pair=permit))
+        self.assertEqual(self.journal.get(a, 'seat')['state'], 'granted')
+
+    def test_terminal_event_releases_exact_tool_borrower_for_waiter(self):
+        self.enqueue('a', 'a-turn')
+        self.dispatch()
+        b, second = self.enqueue('b', 'b-turn')
+        self.dispatch()
+        _, waiting = self.enqueue('b', 'later')
+        self.journal.finish(second, {'choices': [{'finish_reason': 'tool_calls'}]})
+        parked = self.journal.yield_by_key('seat', 'b-turn', 'call')
+        self.assertEqual(parked['state'], 'granted')
+        self.assertIsNone(self.dispatch())
+        self.journal.yield_by_key('seat', 'b-turn', 'call', terminal_turn=True)
+        self.assertEqual(self.dispatch()['execution']['id'], waiting)
+
     def test_admits_three_then_refills_without_the_original_primary(self):
         a, ax = self.enqueue('a')
         _, bx = self.enqueue('b')

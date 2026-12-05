@@ -902,18 +902,28 @@ class Arbiter:
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
             return self.execution(execution_id, owner)
 
+    def _held_tool_call(self, owner):
+        """The last dispatched chat still owns its turn while local tools run."""
+        if owner['state'] != 'granted' or owner['lifetime'] != 'work_session' or owner['active_execution']:
+            return None
+        last = self.db.execute("SELECT id,state FROM executions WHERE grant_id=? "
+                               "AND state!='queued' ORDER BY rowid DESC LIMIT 1", (owner['id'],)).fetchone()
+        if last and last['state'] == 'complete' and self._ended_with_tool_calls(last['id']):
+            return last['id']
+        return None
+
     def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
         policy = self.stint_policy
         if not policy or not policy.parallel_enabled or permitted_pair is None:
             return None
-        if any(owner['state'] != 'granted' or not owner['active_execution']
+        if any(owner['state'] != 'granted'
                or owner['release_requested'] or owner['yield_requested'] for owner in owners):
             return None
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
         if continuation is not None:
             head = self._ready_grant(resource)
-            if (head is not None or continuation['active_execution'] or continuation['release_requested']
+            if ((head is not None and not policy.capacity_parallel) or continuation['active_execution'] or continuation['release_requested']
                     or continuation['yield_requested'] or continuation['state'] != 'granted'):
                 return None
             if self.db.execute("SELECT 1 FROM dependency_continuations WHERE parent_grant_id=? "
@@ -938,6 +948,10 @@ class Arbiter:
         if not policy.capacity_parallel and not models <= set(policy.parallel_models):
             return None
         executions = [owner['active_execution'] for owner in owners]
+        if policy.capacity_parallel:
+            executions = [call or self._held_tool_call(owner) for owner, call in zip(owners, executions)]
+        if not all(executions):
+            return None
         placeholders = ','.join('?' for _ in executions)
         rows = self.db.execute(f"""SELECT e.request FROM executions e WHERE
             (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued')) AND NOT EXISTS
@@ -970,11 +984,19 @@ class Arbiter:
             # recovered idle borrower without disturbing the remaining owners.
             for owner in owners[:]:
                 if (owner['parallel_slot'] and owner['state'] == 'granted'
-                        and not owner['active_execution'] and not owner['release_requested']):
+                        and not owner['active_execution'] and not owner['release_requested']
+                        and not (self.stint_policy and self.stint_policy.capacity_parallel and self._held_tool_call(owner))):
                     self._handoff(owner, 'parallel_call_ended', now)
                     owners.remove(owner)
             policy = self.stint_policy
             named_pair = policy is not None and policy.parallel_enabled and not policy.capacity_parallel
+            if policy and policy.capacity_parallel and len(owners) > 1:
+                for incumbent in owners:
+                    if self._held_tool_call(incumbent):
+                        peers = [owner for owner in owners if owner['id'] != incumbent['id']]
+                        if (self._parallel_candidate(peers, permitted_pair, continuation=incumbent) is not None
+                                and (permitted_model is None or permitted_model(resource, incumbent['model']) is True)):
+                            return self._start_queued_call(incumbent, incumbent['parallel_slot'], now)
             if named_pair and len(owners) == 2:
                 primary = self._parallel_candidate(owners[1:], permitted_pair, continuation=owners[0])
                 if primary is None or (permitted_model is not None and
@@ -1045,7 +1067,12 @@ class Arbiter:
                     return None
             if grant is None:
                 return None
-            return self._start_queued_call(grant, slot, now)
+            item = self._start_queued_call(grant, slot, now)
+            if item is None and policy and policy.capacity_parallel and len(owners) == 1 and grant['id'] == owners[0]['id']:
+                candidate = self._parallel_candidate(owners, permitted_pair)
+                if candidate is not None and (permitted_model is None or permitted_model(resource, candidate['model']) is True):
+                    return self._start_queued_call(candidate, 1, now)
+            return item
 
     def _start_queued_call(self, grant, slot, now):
         call = self.db.execute("SELECT * FROM executions WHERE grant_id=? AND state='queued'",
@@ -1331,7 +1358,9 @@ class Arbiter:
                 idle_since=? WHERE id=?""",
                             ('released' if released else 'granted', now,
                              None if released else now, grant['id']))
-            if grant['parallel_slot'] and not released:
+            if (grant['parallel_slot'] and not released and not
+                    (self.stint_policy and self.stint_policy.capacity_parallel and not failed
+                     and self._ended_with_tool_calls(execution_id))):
                 # Parallel admission borrows the second slot for this call only.
                 self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
             self._return_dependency(execution_id, now)
