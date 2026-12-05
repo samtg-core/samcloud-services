@@ -1145,7 +1145,7 @@ class Arbiter:
                 self._return_dependency(call['id'], time.time())
             return dict(self._owned(grant_id, owner))
 
-    def yield_by_key(self, owner, grant_key, expected_call_key):
+    def yield_by_key(self, owner, grant_key, expected_call_key, *, terminal_turn=False):
         """A delayed lifecycle event cannot yield a later native call.
 
         Grant/call keys are durable intent IDs, not model finish reasons. This
@@ -1162,7 +1162,7 @@ class Arbiter:
                                      'ORDER BY rowid DESC LIMIT 1', (row['id'],)).fetchone()
             if latest is None or latest['client_key'] != expected_call_key:
                 raise LifecycleStale('lifecycle event does not name the current call boundary')
-            if (self.stint_policy is not None and row['state'] == 'granted'
+            if (not terminal_turn and self.stint_policy is not None and row['state'] == 'granted'
                     and row['lifetime'] == 'work_session'
                     and not row['active_execution'] and not row['release_requested']
                     and latest['state'] == 'complete' and self._ended_with_tool_calls(latest['id'])):

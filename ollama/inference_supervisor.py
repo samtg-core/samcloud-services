@@ -206,8 +206,8 @@ class Supervisor:
         self.pump(grant['resource'])
         return self.journal.get(grant_id, owner)
 
-    def yield_by_key(self, owner, grant_key, expected_call_key):
-        grant = self.journal.yield_by_key(owner, grant_key, expected_call_key)
+    def yield_by_key(self, owner, grant_key, expected_call_key, *, terminal_turn=False):
+        grant = self.journal.yield_by_key(owner, grant_key, expected_call_key, terminal_turn=terminal_turn)
         self.pump(grant['resource'])
         return self.journal.get(grant['id'], owner)
 
