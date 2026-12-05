@@ -94,6 +94,19 @@ class LengthContinuation(unittest.TestCase):
                                   '_length_continuation_nudge': True}]
         self.assertTrue(self.call('turn:api:7', stub).call_key)
 
+    def test_reasoning_only_cutoff_folds_the_nudge_into_the_prompt_row(self):
+        # 15:03 UTC: the cut-off had no text, so Hermes appended only the nudge, then
+        # _merge_consecutive_users folded it into the persisted prompt (same _row_id).
+        prompt = {'role': 'user', 'content': 'build the bare shell', '_row_id': 44, '_db_persisted': True}
+        first = self.call('turn:api:6', [*self.persisted, prompt])
+        folded = {'role': 'user', '_row_id': 44, '_merged_turn_prefix': prompt['content'],
+                  'content': prompt['content'] + '\n\n[System: continue]'}
+        body = {**BODY, 'messages': [*BODY['messages'], {'role': 'user', 'content': 'continue'}]}
+        continued = self.call('turn:api:7', [*self.persisted, folded], body)
+        self.assertEqual(continued.grant_key, first.grant_key)
+        self.assertNotEqual(continued.call_key, first.call_key)
+        self.assertEqual(self.call('turn:api:7', [*self.persisted, folded], body), continued)
+
     def test_fully_persisted_calls_keep_their_existing_boundary(self):
         source = HeldSource.capture('profile', 'session', 'main', self.persisted,
                                     turn_id='turn', api_request_id='turn:api:6')

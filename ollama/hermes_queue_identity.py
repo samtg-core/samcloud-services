@@ -44,8 +44,21 @@ def continuation_part(message):
     marker = CONTINUATION_MARKERS.get(message.get('role'))
     if marker is None or message.get(marker) is not True:
         return None
+    return ('continuation', message['role'], visible_digest(message))
+
+
+# Hermes folds a user row into the user row before it to keep roles alternating
+# (agent/agent_runtime_helpers.py _merge_consecutive_users). The survivor keeps
+# its _row_id, takes the joined text and records the old text under this key.
+# A reasoning-only cut-off appends the "continue" nudge with no assistant row,
+# so the nudge is folded into the persisted prompt and loses its own marker:
+# the live row no longer says what its _row_id stored (ticket 1259, 15:03 UTC).
+MERGED_TURN_PREFIX = '_merged_turn_prefix'
+
+
+def visible_digest(message):
     visible = {key: value for key, value in message.items() if not key.startswith('_')}
-    return ('continuation', message['role'], hashlib.sha256(encoded(visible).encode()).hexdigest())
+    return hashlib.sha256(encoded(visible).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -55,8 +68,9 @@ class HeldSource:
     rows: tuple[int, ...]
     turn_id: str = ''
     api_request_id: str = ''
-    # Transcript order with marked continuation rows in place; empty when every
-    # row is persisted, which keeps the 'rows:' boundary of every earlier call.
+    # Transcript order with marked continuation rows and merged rows in place;
+    # empty when every row is persisted as sent, which keeps the 'rows:'
+    # boundary of every earlier call.
     parts: tuple = ()
 
     def __post_init__(self):
@@ -96,7 +110,12 @@ class HeldSource:
             if type(row) is not int or row <= 0:
                 raise ValueError('held transcript contains an invalid persisted row ID')
             rows.append(row)
-            parts.append(row)
+            if exact and MERGED_TURN_PREFIX in message:
+                # Bind what is sent, not only the row it came from.
+                parts.append(('merged', row, visible_digest(message)))
+                continued = True
+            else:
+                parts.append(row)
         if not rows:
             raise ValueError('held transcript has no persisted source rows')
         scope = 'hermes:' + hashlib.sha256(encoded([profile_scope, session_id]).encode()).hexdigest()
