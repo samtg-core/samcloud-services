@@ -46,6 +46,39 @@ def _holders(registry,own_service):
     return active, ahead
 
 
+
+def catalogue_size(model):
+    """The size a catalogued backend's own loader reserves, or None.
+
+    Whisper, the embed encoder and the pinned VLMs reserve their catalogue
+    size (`load_whisper_model`, `load_embed_model`, `load_vlm_model`). The
+    queue must stage the same number, because `InitialReservations` refuses a
+    reservation whose dimensions change between stage and load. SigLIP fell
+    through to the Ollama name guess (4000 against 4096) and fenced Slice
+    (ticket 1251).
+    """
+    from .manager import VLM_MODELS, match_embed_model, match_whisper_model
+    catalogued = match_whisper_model(model) or match_embed_model(model)
+    if catalogued is not None:
+        return catalogued[2]
+    vlm = next((info for info in VLM_MODELS.values() if info['default'] == model), None)
+    return vlm['memory_mb'] if vlm is not None else None
+
+
+def staged_requirement(model, settings):
+    """What the queue sizes a cold model at, before load_requirement; None asks Ollama.
+
+    An explicit reservation can raise a catalogued size on both sides of the
+    handoff, never lower it below what the loader will reserve.
+    """
+    required = settings.reservation_mb.get(model)
+    if model in settings.cold_load_mb:
+        required = None  # Include current provider weight estimate in the cold fit.
+    size = catalogue_size(model)
+    if size is not None:
+        required = max(size, required or 0)
+    return required
+
 class ManagerCapacitySource:
     def __init__(self,runtime,binding,*,work_permitted=None):
         if work_permitted is not None and type(work_permitted) is not bool:
@@ -499,23 +532,9 @@ class ManagerCapacitySource:
                     # Run 3 keeps the existing demand-driven model estimate.
                     # A deployment may explicitly override it, but starting a
                     # queue does not require a fixed whole-machine reservation.
-                    from .manager import match_embed_model, match_whisper_model
-                    required = settings.reservation_mb.get(model)
-                    if model in settings.cold_load_mb:
-                        required = None  # Include current provider weight estimate in the cold fit.
-                    catalogued = match_whisper_model(model) or match_embed_model(model)
-                    if catalogued is not None:
-                        # The loader uses this same catalogue size. An explicit
-                        # reservation can raise it on both sides of the handoff.
-                        # Without it an embed model fell through to the Ollama
-                        # name guess (4000) while the loader reserved 4096, and
-                        # the mismatched dimensions fenced Slice (ticket 1251).
-                        required = max(catalogued[2], required or 0)
+                    required = staged_requirement(model, settings)
                     if required is None:
-                        from .manager import VLM_MODELS
-                        vlm=next((info for info in VLM_MODELS.values() if info['default']==model),None)
-                        required = vlm['memory_mb'] if vlm is not None else await source_call(
-                            manager.ollama.memory_estimate_mb,model)
+                        required = await source_call(manager.ollama.memory_estimate_mb,model)
                         if self.paused or epoch != self.epoch:
                             return
                         if type(required) is not int or required <= 0:

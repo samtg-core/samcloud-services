@@ -42,6 +42,35 @@ class DeadLocalBackend:
             raise ValueError('archived evidence SHA256 required')
 
 
+@dataclass(frozen=True)
+class ProviderNeverStarted:
+    """Trusted operator attestation that an uncertain call never reached a backend.
+
+    Ticket 1251. Uncertain means "a backend may still be computing". When the
+    operator can show the call failed before any provider work began, waiting
+    for a host reboot (DeadLocalBackend) proves nothing more. Required:
+      - the saved failure shape ends before provider dispatch (for example in
+        reservation admission: `_request_lease` / `InitialReservations._reserve`),
+        quoted in `raised_before`;
+      - a process listing taken with the gateway stopped shows no child process
+        for the model; `evidence_sha256` names that archived listing;
+      - the journal shows no result and zero output events (checked here).
+    The call is failed, not retried: its caller resubmits with a new key.
+    """
+    execution_id: str
+    resource: str
+    host: str
+    raised_before: str
+    evidence_sha256: str
+
+    def validate(self):
+        required(self.execution_id); required(self.resource)
+        required(self.host); required(self.raised_before)
+        if (len(self.evidence_sha256) != 64 or
+                any(c not in '0123456789abcdef' for c in self.evidence_sha256)):
+            raise ValueError('archived evidence SHA256 required')
+
+
 class OfflineRecovery:
     """Exclusive journal operation; never pumps or starts a provider.
 
@@ -114,6 +143,36 @@ class OfflineRecovery:
             self.journal.db.execute("UPDATE grants SET state='queued',active_execution=NULL,updated=?,"
                 'queue_order=?,stint_started=NULL,idle_since=NULL WHERE id=?',
                 (now,self.journal._next_order(),current['grant_id']))
+        return recovery_id
+
+    def fail_never_started(self, expected, *, proof, operator, code, detail):
+        """Fail owned, output-free uncertain work that provably never reached a backend.
+
+        Same compare-and-swap as retry_dead_attempt. A user release does not
+        block it: a call's own release_after sets release_requested when it
+        starts, and failing the call is what lets that release complete.
+        """
+        if not isinstance(proof, ProviderNeverStarted):
+            raise TypeError('trusted never-started attestation required')
+        proof.validate(); required(operator); required(code); required(detail)
+        current = self.inspect(expected['execution_id'])
+        if current != expected:
+            raise Conflict('execution changed after recovery inspection')
+        if proof.execution_id != current['execution_id'] or proof.resource != current['resource']:
+            raise Conflict('attestation names different work or resource')
+        if (current['state'] != 'uncertain' or current['grant_state'] != 'uncertain' or
+                current['active_execution'] != current['execution_id'] or
+                current['has_result'] or current['output_events']):
+            raise Conflict('only owned, output-free uncertain work may be failed as never started')
+        self.journal.finish(current['execution_id'],
+                            {'kind': 'error', 'status': 503, 'code': code, 'detail': detail},
+                            failed=True)
+        recovery_id = uuid.uuid4().hex
+        with self.journal.transaction():
+            self.journal.db.execute('INSERT INTO backend_attempt_recoveries VALUES(?,?,?,?,?,?,?)',
+                (recovery_id, current['execution_id'], current['lifecycle_seq'], time.time(),
+                 current['request_sha256'], operator,
+                 encoded({'action': 'failed_never_started', **asdict(proof)})))
         return recovery_id
 
     def close(self):

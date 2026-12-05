@@ -16,8 +16,10 @@
 # checkout is staged beside the live one (stage-source.sh), a new composition
 # is sealed beside the live one (reseal.py) and checked with the launcher's own
 # --inspect. --restart then backs up the run script, points its exec line at
-# the new composition, sends TERM to the running gateway (launchd KeepAlive
-# starts the new one) and waits for /status to report the new loaded_commit.
+# the new composition through restart-held.sh: the job is held on a placeholder,
+# the old gateway and any native worker it left are stopped, then the run
+# script is switched and launchd KeepAlive starts the new gateway. It then
+# waits for /status to report the new loaded_commit.
 # The rollback command is printed before anything is switched.
 set -euo pipefail
 host=${1:?host} commit=${2:?commit} mode=${3:-}
@@ -98,8 +100,11 @@ echo "deploy: $preflight"
 stamp=$(date -u +%Y%m%dT%H%MZ)
 backup="$RUN_SCRIPT.bak-$stamp-pre-$short"
 echo "deploy: ROLLBACK: ssh samcloud \"$DEVICE -- bash -lc 'cp -p $backup $RUN_SCRIPT && pkill -TERM -f $new_dir/gateway.py'\" < /dev/null"
-remote "cp -p $RUN_SCRIPT $backup && sed -i.tmp \"s#$live_dir/gateway.py#$new_dir/gateway.py#\" $RUN_SCRIPT && rm -f $RUN_SCRIPT.tmp && grep -c $new_dir/gateway.py $RUN_SCRIPT"
-remote "pkill -TERM -f $live_dir/gateway.py; echo signalled"
+# Hold the job, stop the old gateway and any native worker it leaves behind,
+# then switch (restart-held.sh; ticket 1251). The new gateway never starts
+# beside an orphan of the old one.
+ship "$here/restart-held.sh" "$work/restart-held.sh"
+remote "bash $work/restart-held.sh $RUN_SCRIPT $backup $live_dir $new_dir"
 for _ in $(seq 1 60); do
   loaded=$(curl -s -m 5 -H @"$HOME/.samcloud/token.hdr" "$URL/status" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("loaded_commit",""))' 2>/dev/null || true)
   [[ $loaded == "$commit" ]] && { echo "deploy: $host serving $short"; exit 0; }
