@@ -15,7 +15,8 @@ class PlaneUnavailable(RuntimeError):
 
 
 class CoordinatorPlane:
-    def __init__(self, owner_id, header, *, transport=None):
+    def __init__(self, owner_id, header, *, model=None, transport=None):
+        self.model = model
         self.owner_id, self.header = owner_id, header
         self._verified_digest = None
         self._file_owner = None
@@ -70,7 +71,9 @@ class CoordinatorPlane:
 
     async def create(self, saved_request):
         # This body must already be committed to GroupIntents by the actor.
-        return await self._request('POST', '/api/v1/lease-groups', saved_request)
+        # The plane stores this display label outside the pinned placement hash.
+        payload = {**saved_request, 'model': self.model} if self.model else saved_request
+        return await self._request('POST', '/api/v1/lease-groups', payload)
 
     async def group(self, group_id):
         return await self._request('GET', self._group(group_id))
