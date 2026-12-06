@@ -371,6 +371,21 @@ class ManagerCapacitySource:
             raise ValueError('Native lease ownership unconfirmed')
         return expiry.timestamp()
 
+    def _reserved_cold_native(self, resource, model, lifecycle, observation):
+        lease, expiry, execution = observation
+        key = (resource, model)
+        if (execution is not None or lifecycle.active or lifecycle.resident is not None
+                or lifecycle.worker.execution is not None or lifecycle.worker.process is not None
+                or expiry <= time.time() or self.last_model.get(key, {}).get('reason') != 'cold_fit'
+                or self.observed_cold_reservations.get(key) != (lease, expiry)
+                or self.permitted_model(resource, model) is not True):
+            return False
+        try:
+            intent = lifecycle.reservations.snapshot(model)
+        except (OSError, RuntimeError):
+            return False
+        return bool(intent and intent.get('state') == 'reserved' and intent.get('lease_id') == lease)
+
     def permitted_native_pair(self, resource, first, second, incumbent, candidate):
         running = self.native_leases.get((resource, first))
         staged = self.native_leases.get((resource, second))
@@ -381,6 +396,13 @@ class ManagerCapacitySource:
         next_lease, next_expiry, next_execution = staged
         worker = incumbent.worker
         reason = self.last_model.get((resource, first), {}).get('reason')
+        if reason == 'cold_fit':
+            # Both workers can cool while their tool turns retain ownership.
+            # Bootstrap one load. Once physically active it uses the ordinary pair path.
+            return (lease != next_lease and worker.binding.port != candidate.worker.binding.port
+                    and self._reserved_cold_native(resource, first, incumbent, running)
+                    and self._reserved_cold_native(resource, second, candidate, staged)
+                    and not self.runtime.queue.supervisor.journal.has_active_model(resource, first))
         if reason == 'native_worker_active':
             owns = (execution is not None and incumbent.active.get(execution) == (lease, worker.binding)
                     and worker.execution == execution)
