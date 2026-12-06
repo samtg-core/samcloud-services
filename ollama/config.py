@@ -129,6 +129,14 @@ SC_RESOURCE_ID = _env("SC_RESOURCE_ID", f"{SC_DEVICE}/gpu-0")
 # --- auth middleware ---
 SC_VERIFY_URL = _env("SC_VERIFY_URL", f"{SC_BASE}/auth/verify")
 SC_REQUIRED_SCOPE = _env("SC_REQUIRED_SCOPE", f"device:{SC_DEVICE}")
+# Registered services admitted without SC_REQUIRED_SCOPE (ticket 1238). A
+# service token is scoped to its own service, so the group gate above refuses
+# it; a web service that needs this box (the explorer's text search) would
+# otherwise call with some seat's token. Comma-separated service ids, e.g.
+# "wafer-claude/explorer". Each listed service reaches this gateway and
+# nothing more: its token keeps its own scopes everywhere else.
+SC_ALLOWED_SERVICES = frozenset(
+    s.strip() for s in _env("SC_ALLOWED_SERVICES", "").split(",") if s.strip())
 AUTH_ENABLED = _env_bool("AUTH_ENABLED", True)
 AUTH_CACHE_TTL = _env_int("AUTH_CACHE_TTL", 300)
 
