@@ -454,6 +454,46 @@ class PairCapacityEvidence(unittest.TestCase):
         incumbent.resident_ready = lambda: False
         self.assertFalse(allowed())
 
+    def test_cold_native_turns_restart_only_on_exact_independent_reservations(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        journal = Mock()
+        journal.has_active_model.return_value = False
+        runtime = SimpleNamespace(capacity=SimpleNamespace(), queue=SimpleNamespace(
+            supervisor=SimpleNamespace(journal=journal)))
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        expiry = time.time() + 60
+        def cold(model, port):
+            lease = 'lease-' + model
+            key = ('gpu', model)
+            source.last_model[key] = {'reason': 'cold_fit'}
+            source.native_leases[key] = (lease, expiry, None)
+            source.observed_cold_reservations[key] = (lease, expiry)
+            reservations = Mock()
+            reservations.snapshot.return_value = {'state': 'reserved', 'lease_id': lease}
+            return SimpleNamespace(reservations=reservations, active={}, resident=None,
+                                   worker=SimpleNamespace(binding=SimpleNamespace(port=port),
+                                                          execution=None, process=None))
+        a, b = cold('a', 1), cold('b', 2)
+        def allowed():
+            return source.permitted_native_pair('gpu', 'a', 'b', a, b)
+        self.assertTrue(allowed())
+        journal.has_active_model.return_value = True
+        self.assertFalse(allowed())
+        journal.has_active_model.return_value = False
+        b.worker.process = object()
+        self.assertFalse(allowed())
+        b.worker.process = None
+        b.reservations.snapshot.return_value['lease_id'] = 'replacement'
+        self.assertFalse(allowed())
+        b.reservations.snapshot.return_value['lease_id'] = 'lease-b'
+        source.observed_cold_reservations.clear()
+        self.assertFalse(allowed())
+
     def test_capacity_mode_accepts_a_current_cold_reservation_on_an_independent_worker(self):
         import time
         from types import SimpleNamespace
