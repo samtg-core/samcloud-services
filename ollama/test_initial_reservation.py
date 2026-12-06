@@ -67,7 +67,7 @@ class InitialReservation(unittest.TestCase):
         self.client.request_lease.return_value = dict(self.receipt, status='queued')
         with self.assertRaises(CapacityDeferred):
             self.reserve(self.open(**opts))
-        self.client.request_lease.assert_called_once_with(resource_id='gpu', service_id='service',
+        self.client.request_lease.assert_called_once_with(resource_id='gpu', service_id='service', model='qwen',
             ttl_seconds=3600, exclusive=True, wait=True)
         saved = self.store.snapshot('qwen')
         self.assertEqual((saved['memory_mb'], saved['exclusive']), (61440, 1))

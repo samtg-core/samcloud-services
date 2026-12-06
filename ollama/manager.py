@@ -564,6 +564,7 @@ class ModelManager:
                 lease_resp = self.sc.request_lease(
                     resource_id=RESOURCE_ID,
                     service_id=SERVICE_ID,
+                    model=name,
                     memory_mb=mm.memory_mb,
                     ttl_seconds=LEASE_TTL,
                 )
@@ -2343,6 +2344,7 @@ class ModelManager:
             resp = self.sc.request_lease(
                 resource_id=RESOURCE_ID,
                 service_id=SERVICE_ID,
+                model=model_name,
                 memory_mb=memory_mb,
                 ttl_seconds=LEASE_TTL,
             )
@@ -2430,7 +2432,7 @@ class ModelManager:
         except Exception:
             return None
 
-    def acquire_pool(self, purpose: str = "generation") -> str:
+    def acquire_pool(self, purpose: str = "generation", model: Optional[str] = None) -> str:
         """Take the exclusive lease on the pool, or raise capacity.PoolBusy.
 
         There is no wait-and-retry here on purpose. The pool serves one request
@@ -2441,6 +2443,7 @@ class ModelManager:
         try:
             resp = self.sc.request_lease(
                 resource_id=EXO_RESOURCE_ID,
+                model=model,
                 service_id=SERVICE_ID,
                 memory_mb=None,      # the pool is TAKEN, not metered in bytes
                 ttl_seconds=EXO_LEASE_TTL,

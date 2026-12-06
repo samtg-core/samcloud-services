@@ -2381,7 +2381,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
                 # them. On the loop that is up to ~31s of every other route
                 # stalling while this one decides to decline — the decline path
                 # becoming the outage it exists to report.
-                lease_id = await asyncio.to_thread(mgr.acquire_pool, purpose)
+                lease_id = await asyncio.to_thread(mgr.acquire_pool, purpose, model=mm.name)
             except capacity.PoolBusy as e:
                 raise _busy_503(e)
 
@@ -2489,7 +2489,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
             # Trading ~100ms of loop for a guaranteed release is the right way
             # round on an exclusive resource, where a stranded lease does not
             # slow the pool down, it closes it.
-            lease_id = await asyncio.to_thread(mgr.acquire_pool, purpose)
+            lease_id = await asyncio.to_thread(mgr.acquire_pool, purpose, model=mm.name)
             try:
                 # Streamed and aggregated rather than sent with stream:false —
                 # exo's non-streaming endpoint returns headers and no body (see

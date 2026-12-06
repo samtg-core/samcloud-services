@@ -189,7 +189,7 @@ class InitialReservations:
                        (model,predecessor,memory_mb,ttl_seconds,'unknown'))
             try:
                 receipt = self.client.request_lease(resource_id=self.models[model],
-                    service_id=self.service,memory_mb=memory_mb,ttl_seconds=ttl_seconds)
+                    model=model,service_id=self.service,memory_mb=memory_mb,ttl_seconds=ttl_seconds)
             except Exception:
                 raise Conflict('sizing reply unknown; predecessor retained') from None
             if not isinstance(receipt,dict):
@@ -330,7 +330,7 @@ class InitialReservations:
                                  else {'wait':True} if self.wait else {})
                 dimensions = {'exclusive': True} if exclusive else {'memory_mb': memory_mb}
                 receipt = self.client.request_lease(resource_id=resource,
-                    service_id=service_id, ttl_seconds=ttl_seconds, **dimensions,
+                    model=model, service_id=service_id, ttl_seconds=ttl_seconds, **dimensions,
                     **queue_options)
             except Exception:
                 raise Conflict('initial reservation reply unknown; do not repeat allocation') from None

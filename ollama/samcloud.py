@@ -62,6 +62,7 @@ class SamcloudClient:
         max_total_s: Optional[int] = None,
         wait_s: Optional[int] = None,
         wait: bool = False,
+        model: Optional[str] = None,
     ) -> dict:
         """Request a lease. Returns `{"status_code": int, ...body}`.
 
@@ -92,6 +93,8 @@ class SamcloudClient:
         if type(wait) is not bool:
             raise ValueError('wait must be a boolean')
         payload: dict = {"ttl_seconds": ttl_seconds}
+        if model is not None:
+            payload["model"] = model
         if wait:
             payload['wait'] = True
         if wait_s is not None:
