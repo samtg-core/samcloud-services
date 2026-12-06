@@ -42,7 +42,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from typing import Optional
 
@@ -541,6 +541,23 @@ class ChatRequest(BaseModel):
     # True cannot become a budget through pydantic's coercion.
     _reasoning_problem: Optional[str] = PrivateAttr(default=None)
     _native_sampling: dict = PrivateAttr(default_factory=dict)
+
+    @field_validator('messages')
+    @classmethod
+    def _reject_local_image_urls(cls, messages):
+        for message in messages:
+            content = message.get('content')
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict) or part.get('type') != 'image_url':
+                    continue
+                url = part.get('image_url')
+                if isinstance(url, dict):
+                    url = url.get('url')
+                if isinstance(url, str) and url.lstrip()[:5].lower() == 'file:':
+                    raise ValueError('Send image bytes as a data:image URL. The provider cannot read caller-local files.')
+        return messages
 
     @model_validator(mode='wrap')
     @classmethod
