@@ -127,7 +127,7 @@ VLM_PYTHON = config.VLM_PYTHON
 VLM_STARTUP_TIMEOUT = config.VLM_STARTUP_TIMEOUT
 VLM_MODELS = {
     "gemma-4": {"default": "mlx-community/gemma-4-31b-it-nvfp4", "memory_mb": 18700},
-    "qwen2.5-vl": {"default": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit", "memory_mb": 5700},
+    "qwen2.5-vl": {"default": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit", "memory_mb": config.QWEN25_VL_MEMORY_MB},
 }
 VLM_DEFAULT_MEMORY_MB = 18700
 

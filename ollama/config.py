@@ -510,6 +510,8 @@ VLM_PYTHON = _env(
     str(Path.home() / "code" / "mlx-vlm-server" / ".venv" / "bin" / "python"),
 )
 VLM_STARTUP_TIMEOUT = _env_int("VLM_STARTUP_TIMEOUT", 120)
+# A host can raise the catalogue reservation after measuring its image workload.
+QWEN25_VL_MEMORY_MB = max(5700, _env_int("QWEN25_VL_MEMORY_MB", 5700))
 
 # --- speech to text (Backend.WHISPER) ---
 # A fourth gateway-owned backend, the same shape as mlx-vlm: a child process on
