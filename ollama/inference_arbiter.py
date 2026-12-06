@@ -1373,35 +1373,39 @@ class Arbiter:
 
     def finish(self, execution_id, result, *, failed=False):
         """Supervisor only: call after backend execution actually terminates."""
+        with self.transaction():
+            self._finish_locked(execution_id, result, failed=failed)
+
+    def _finish_locked(self, execution_id, result, *, failed):
+        """Record completion inside the caller's journal transaction."""
         body = encoded(result)
         state = 'failed' if failed else 'complete'
-        with self.transaction():
-            row = self.db.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
-            if row is None:
-                raise NotFound()
-            if row['state'] in ('queued', 'cancelled'):
-                raise Conflict("execution was not dispatched")
-            if row['state'] in ('complete', 'failed'):
-                if row['state'] != state or row['result'] != body:
-                    raise Conflict("terminal execution cannot be overwritten")
-                return
-            grant = self.db.execute("SELECT * FROM grants WHERE id=?", (row['grant_id'],)).fetchone()
-            if grant['active_execution'] != execution_id:
-                raise Conflict("execution no longer owns the grant")
-            now = time.time()
-            self.db.execute("UPDATE executions SET state=?,result=?,updated=? WHERE id=?",
-                            (state, body, now, execution_id))
-            released = bool(grant['release_requested'] or grant['lifetime'] == 'execution')
-            self.db.execute("""UPDATE grants SET state=?,active_execution=NULL,updated=?,
-                idle_since=? WHERE id=?""",
-                            ('released' if released else 'granted', now,
-                             None if released else now, grant['id']))
-            if (grant['parallel_slot'] and not released and not
-                    (self.stint_policy and self.stint_policy.capacity_parallel and not failed
-                     and self._ended_with_tool_calls(execution_id))):
-                # A one-call borrower has no pending tool continuation.
-                self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
-            self._return_dependency(execution_id, now)
+        row = self.db.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
+        if row is None:
+            raise NotFound()
+        if row['state'] in ('queued', 'cancelled'):
+            raise Conflict("execution was not dispatched")
+        if row['state'] in ('complete', 'failed'):
+            if row['state'] != state or row['result'] != body:
+                raise Conflict("terminal execution cannot be overwritten")
+            return
+        grant = self.db.execute("SELECT * FROM grants WHERE id=?", (row['grant_id'],)).fetchone()
+        if grant['active_execution'] != execution_id:
+            raise Conflict("execution no longer owns the grant")
+        now = time.time()
+        self.db.execute("UPDATE executions SET state=?,result=?,updated=? WHERE id=?",
+                        (state, body, now, execution_id))
+        released = bool(grant['release_requested'] or grant['lifetime'] == 'execution')
+        self.db.execute("""UPDATE grants SET state=?,active_execution=NULL,updated=?,
+            idle_since=? WHERE id=?""",
+                        ('released' if released else 'granted', now,
+                         None if released else now, grant['id']))
+        if (grant['parallel_slot'] and not released and not
+                (self.stint_policy and self.stint_policy.capacity_parallel and not failed
+                 and self._ended_with_tool_calls(execution_id))):
+            # A one-call borrower has no pending tool continuation.
+            self._handoff(self._owned(grant['id'], grant['owner']), 'parallel_call_ended', now)
+        self._return_dependency(execution_id, now)
 
     def defer_capacity(self, execution_id, reason):
         """Put the SAME logical request back in queue, atomically blocking retry.

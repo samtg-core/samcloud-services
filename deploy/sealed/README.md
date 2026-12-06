@@ -108,7 +108,15 @@ script as `restart-held.sh` does), through `ollama/inference_recovery.py`:
   UTC, an embedding refused at reservation for a 4000/4096 MB size mismatch
   (ticket 1251).
 
-Both write one row to `backend_attempt_recoveries` with the operator and the
+- **A local vision worker returned an error and has exited: fail.**
+  For an output-free, non-streaming call, archive the dispatch, HTTP error,
+  exact worker identity and confirmed exit. Fence automatic revival and hold
+  the supervisor lock. Call `OfflineRecovery.fail_stopped_local_vision`
+  with the inspected execution, model, operator and archived evidence digest.
+  It checks the local process inventory and listener, then commits the failed
+  execution and its audit row together. Requests keep their original positions.
+
+These methods write one row to `backend_attempt_recoveries` with the operator and the
 evidence. Anything else, including a call with output or one whose failure shape
 reaches the provider, stays uncertain until someone who owns the backend decides.
 

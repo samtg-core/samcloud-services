@@ -7,6 +7,7 @@ the scheduler lock proves only scheduler exclusion, not backend termination.
 from dataclasses import dataclass, asdict
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import time
@@ -173,6 +174,50 @@ class OfflineRecovery:
                 (recovery_id, current['execution_id'], current['lifecycle_seq'], time.time(),
                  current['request_sha256'], operator,
                  encoded({'action': 'failed_never_started', **asdict(proof)})))
+        return recovery_id
+
+    def fail_stopped_local_vision(self, expected, *, model, operator, evidence_sha256):
+        """Operator-only after fencing revival and observing the owned VLM worker exit.
+
+        The evidence must tie the dispatched call to the local synchronous vision
+        worker and its final HTTP error. Independently require an empty backend
+        inventory and a refused local port while holding scheduler exclusion.
+        """
+        from .inference_shared_resource import cold_vision_absent
+        from .manager import VLM_MODELS
+
+        required(operator)
+        if model not in {entry['default'] for entry in VLM_MODELS.values()}:
+            raise Conflict('exact local vision model required')
+        if (len(evidence_sha256) != 64 or
+                any(c not in '0123456789abcdef' for c in evidence_sha256)):
+            raise ValueError('archived evidence SHA256 required')
+        if cold_vision_absent() is not True:
+            raise Conflict('local vision backend absence unconfirmed')
+        with self.journal.transaction():
+            current = self.inspect(expected['execution_id'])
+            if current != expected:
+                raise Conflict('execution changed after recovery inspection')
+            if (current['state'] != 'uncertain' or current['grant_state'] != 'uncertain' or
+                    current['active_execution'] != current['execution_id'] or
+                    current['has_result'] or current['output_events']):
+                raise Conflict('owned output-free uncertain work required')
+            row = self.journal.db.execute(
+                'SELECT e.request,g.model FROM executions e JOIN grants g ON g.id=e.grant_id '
+                'WHERE e.id=?', (current['execution_id'],)).fetchone()
+            call = json.loads(row['request'])
+            if (row['model'] != model or call.get('operation') != 'chat' or
+                    call['body'].get('model') != model or call['body'].get('stream') is not False):
+                raise Conflict('nonstream local vision call required')
+            recovery_id = uuid.uuid4().hex
+            self.journal.db.execute('INSERT INTO backend_attempt_recoveries VALUES(?,?,?,?,?,?,?)',
+                (recovery_id, current['execution_id'], current['lifecycle_seq'], time.time(),
+                 current['request_sha256'], operator, encoded({
+                     'action': 'failed_after_local_vision_exit', 'model': model,
+                     'evidence_sha256': evidence_sha256})))
+            self.journal._finish_locked(current['execution_id'], {
+                'kind': 'error', 'status': 502, 'code': 'local_vision_failed',
+                'detail': 'Local vision worker failed before returning an answer.'}, failed=True)
         return recovery_id
 
     def close(self):
