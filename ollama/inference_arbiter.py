@@ -669,8 +669,11 @@ class Arbiter:
 
     def _return_dependency(self, execution_id, now):
         """Hand an ended execution's position back before the next client POST."""
-        link = self.db.execute('SELECT * FROM dependency_continuations WHERE execution_id=?',
-                               (execution_id,)).fetchone()
+        link = self.db.execute(
+            "SELECT h.*,g.model AS child_worker,g.parallel_slot AS child_slot,g.state AS child_state "
+            "FROM dependency_continuations h JOIN executions e ON e.id=h.execution_id "
+            "JOIN grants g ON g.id=e.grant_id WHERE h.execution_id=?",
+            (execution_id,)).fetchone()
         if link is None or link['phase'] not in ('pending', 'active'):
             return
         parent = self.db.execute('SELECT * FROM grants WHERE id=?', (link['parent_grant_id'],)).fetchone()
@@ -686,17 +689,22 @@ class Arbiter:
         if parent['state'] != 'queued' or parent['handoff_reason'] != 'dependency_wait':
             self._close_parent_continuations(parent['id'])
             return
-        another_owner = self.db.execute("SELECT 1 FROM grants WHERE resource=? "
-            "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchone()
-        if another_owner and not (self.stint_policy and self.stint_policy.capacity_parallel):
+        peers = self.db.execute("SELECT state,model,parallel_slot FROM grants WHERE resource=? "
+            "AND state IN ('granted','uncertain')", (parent['resource'],)).fetchall()
+        if peers and not (self.stint_policy and self.stint_policy.capacity_parallel):
             self._close_parent_continuations(parent['id'])
             return
-        # When a peer still owns a lane, preserve the returning parent's
-        # place without claiming capacity or preempting that peer.
-        state = 'queued' if another_owner else 'granted'
-        self.db.execute("UPDATE grants SET state=?,queue_order=?,yield_requested=0,"
+        # Return a released same-worker dependency's slot before an unrelated
+        # turn can borrow it. Its parent's next POST still needs admission.
+        slot = parent['parallel_slot']
+        state = 'queued' if peers else 'granted'
+        if (peers and link['child_state'] == 'released' and link['child_worker'] == parent['model']
+                and all(peer['state'] == 'granted' and peer['model'] != parent['model']
+                        and (link['child_slot'] or peer['parallel_slot']) for peer in peers)):
+            state, slot = 'granted', link['child_slot']
+        self.db.execute("UPDATE grants SET state=?,parallel_slot=?,queue_order=?,yield_requested=0,"
             "handoff_reason='dependency_return',idle_since=?,updated=? WHERE id=?",
-            (state, link['parent_queue_order'], now, now, parent['id']))
+            (state, slot, link['parent_queue_order'], now, now, parent['id']))
         self.db.execute("UPDATE dependency_continuations SET phase='returned' WHERE execution_id=?",
                         (execution_id,))
 
@@ -997,7 +1005,7 @@ class Arbiter:
 
     def _held_tool_call(self, owner):
         last = self._idle_completed_call(owner)
-        return last if last and self._ended_with_tool_calls(last) else None
+        return last if last and (self._ended_with_tool_calls(last) or self._has_return_credit(owner['id'])) else None
 
     def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
         policy = self.stint_policy
@@ -1015,7 +1023,7 @@ class Arbiter:
                     or continuation['yield_requested'] or continuation['state'] != 'granted'):
                 return None
             if self.db.execute("SELECT 1 FROM dependency_continuations WHERE parent_grant_id=? "
-                               "AND phase!='closed'", (continuation['id'],)).fetchone():
+                               "AND phase IN ('pending','active')", (continuation['id'],)).fetchone():
                 return None
             head = continuation
         else:
