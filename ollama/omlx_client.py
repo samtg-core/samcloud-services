@@ -292,14 +292,18 @@ class ReservedWorkerLifecycle:
         self.lock = asyncio.Lock()
         self.maintenance = None
         self.release_task = None
+        self.turn_held = None  # bound to the journal for this worker at startup
         self.on_resident = None  # capacity source hint, bound at startup
         self._wake = None
 
     def resident_ready(self):
         return self.resident is not None and self._reusable(self.resident, self.clock())
 
+    def _keep_resident(self, resident, now):
+        return now < resident.deadline or (self.turn_held is not None and self.turn_held())
+
     def _reusable(self, resident, now):
-        return (now < resident.deadline and self.lease_expiry is not None
+        return (self._keep_resident(resident, now) and self.lease_expiry is not None
                 and self.lease_expiry - now > self.reuse_runway
                 and self.worker.running(resident.execution))
 
@@ -423,7 +427,12 @@ class ReservedWorkerLifecycle:
             return None
         times = []
         if self.resident is not None:
-            times.append(self.resident.deadline)
+            deadline = self.resident.deadline
+            now = self.clock()
+            # Once keep-alive elapses, recheck turn ownership without spinning.
+            if now >= deadline and self._keep_resident(self.resident, now):
+                deadline = now + 1
+            times.append(deadline)
         if self.lease_expiry is not None:
             if self.renewable:
                 times.append(max(self.lease_expiry - self.renew_margin, self.retry_at))
@@ -459,7 +468,7 @@ class ReservedWorkerLifecycle:
             resident = self.resident
             if (self.renewable and self.lease_expiry is not None and now >= self.retry_at
                     and self.lease_expiry - now <= self.renew_margin
-                    and (resident is None or now < resident.deadline)):
+                    and (resident is None or self._keep_resident(resident, now))):
                 await self._renew(now)
                 now = self.clock()
             if self.resident is not None and not self._reusable(self.resident, now):
