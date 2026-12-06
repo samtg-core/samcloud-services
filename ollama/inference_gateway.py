@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 
+from pydantic import ValidationError
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
@@ -169,7 +170,13 @@ class GatewayQueue:
             response = await handler(req_type(**call['body']), queue_owned=True)
             return {'kind':'json', 'body':response}
         req_type = self.service.ChatRequest if call['operation'] == 'chat' else self.service.CompletionRequest
-        req = req_type(**call['body'])
+        try:
+            req = req_type(**call['body'])
+        except ValidationError:
+            # A persisted request can predate today's input validation. No
+            # local model has been resolved, claimed or dispatched yet.
+            raise BackendEnded({'kind': 'error', 'status': 422,
+                                'detail': 'Invalid queued inference request'}) from None
         # Resolve/load only AFTER exclusive admission. A waiting request must
         # not evict/load a model under the current runner before it owns capacity.
         try:
