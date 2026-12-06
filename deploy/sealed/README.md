@@ -79,6 +79,27 @@ The deploy then waits up to five minutes for `/status` to report the new
 To roll back, copy the backup over the run script and TERM the new gateway. The
 deploy prints that exact command.
 
+## Obelisk DFlash2 worker routing
+
+Crew clients request `inkling-2-mini:26b-splash-dflash2-128k`. Its
+`stint_policy.worker_groups` entry names two local Splash processes.
+Each process needs its own confirmed physical lease. The public API returns
+the requested model even when the second process handles the turn.
+The journal's `grants.offering` identifies the public request and
+`grants.model` identifies the assigned worker once `worker_assigned=1`.
+Earlier grants have a null offering and retain their original worker.
+The older `-b` profile still addresses its individual worker during migration.
+
+To turn off pooling, remove the group from both Obelisk queue configuration
+files and stage and drain a composition that still understands the offering
+column. Pending unassigned requests then use the canonical worker. Assigned
+turns, including pending tool returns and uncertain calls, keep their worker.
+Keep both native worker definitions available until those turns end. For a
+rollback to a binary predating the offering column, that binary interprets
+the worker name as the caller's requested model. A retry for a pooled grant
+assigned to the second worker can therefore return a conflict. Use the
+configuration rollback for an active journal; retain the journal for replay.
+
 ## Recovering an uncertain call
 
 `uncertain` means a backend may still be computing for the call. It holds the

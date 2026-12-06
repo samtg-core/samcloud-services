@@ -89,6 +89,21 @@ class OfferingWorkers(unittest.TestCase):
             start('later', 'later')
             self.assertIsNone(dispatch())
 
+    def test_queued_request_survives_disabling_pool_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'queue.sqlite'
+            policy = StintPolicy(capacity_parallel=True, worker_groups={'dflash': ['dflash', 'second']})
+            journal = Arbiter(path, stint_policy=policy)
+            grant = journal.submit('producer', 'turn', 'gpu-0', 'dflash')
+            original = journal.enqueue(grant['id'], 'producer', 'first', {'operation': 'chat'})
+            journal.close()
+            restored = Arbiter(path, stint_policy=StintPolicy(capacity_parallel=True))
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.pending_models('gpu-0'), ['dflash'])
+            result = restored.dispatch_next('gpu-0', permitted_model=lambda *_: True)
+            self.assertIsNotNone(result)
+            self.assertEqual((result['execution']['id'], result['grant']['model']), (original['id'], 'dflash'))
+
     def test_second_owner_runs_while_first_owners_tool_keeps_its_grant(self):
         with tempfile.TemporaryDirectory() as directory:
             journal = Arbiter(Path(directory) / 'queue.sqlite',

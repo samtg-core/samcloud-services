@@ -385,7 +385,7 @@ class Arbiter:
                 break
             workers = (row['model'],)
             if row['offering'] and not row['worker_assigned'] and self.stint_policy:
-                workers = dict(self.stint_policy.worker_groups).get(row['offering'], ())
+                workers = dict(self.stint_policy.worker_groups).get(row['offering'], workers)
             for worker in workers:
                 if worker in skip_models:
                     continue
@@ -1061,7 +1061,7 @@ class Arbiter:
             return None
         candidates = (head['model'],)
         if head['offering'] and not head['worker_assigned']:
-            candidates = dict(policy.worker_groups).get(head['offering'], ())
+            candidates = dict(policy.worker_groups).get(head['offering'], candidates)
         for candidate in candidates:
             if candidate not in active_models and all(
                     permitted_pair(resource, model, candidate) is True for model in active_models):
