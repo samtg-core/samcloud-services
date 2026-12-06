@@ -12,6 +12,8 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import stat
+import tempfile
 import uuid
 
 from .inference_arbiter import Conflict, encoded, required
@@ -48,12 +50,23 @@ class IdentityStore:
     def __init__(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        # Closing any raw fd for a live SQLite inode can release another
+        # connection's POSIX locks in this process. Publish a closed, private
+        # file atomically on first use, then let SQLite own every open.
         try:
-            if os.fstat(fd).st_mode & 0o077:
-                raise PermissionError('call identity store must be private')
-        finally:
-            os.close(fd)
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as seed:
+                seed_path = Path(seed.name)
+            try:
+                os.link(seed_path, path)
+            except FileExistsError:
+                pass  # Another opener published first.
+            finally:
+                seed_path.unlink()
+            mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise PermissionError('call identity store must be a private regular file')
         self.db = sqlite3.connect(path, isolation_level=None, timeout=10)
         self.db.execute('PRAGMA synchronous=FULL')
         self.db.execute('PRAGMA foreign_keys=ON')

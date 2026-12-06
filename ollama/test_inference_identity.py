@@ -1,8 +1,12 @@
 """Explicit host boundaries persist; content equality never deduplicates intent."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from .inference_identity import IdentityStore, Conflict
 
@@ -52,10 +56,36 @@ class IdentityContract(unittest.TestCase):
         self.assertNotEqual(first.grant_key, bind('tail:1', work='input:2').grant_key)
 
     def test_concurrent_connections_allocate_one_identity(self):
-        self.bind()  # initialize schema before racing allocations
         with ThreadPoolExecutor(max_workers=4) as pool:
             keys = list(pool.map(lambda _: self.bind(call='concurrent'), range(12)))
         self.assertEqual(len(set(keys)), 1)
+
+    def test_reopen_keeps_other_connections_writer_lock(self):
+        holder = IdentityStore(self.path)
+        self.addCleanup(holder.close)
+        holder.db.execute("BEGIN IMMEDIATE")
+        probe = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=0)
+try:
+    db.execute("BEGIN IMMEDIATE")
+except sqlite3.OperationalError as exc:
+    if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+        sys.exit(0)
+    raise
+sys.exit("second process acquired the writer lock")
+"""
+        # Probe after the second constructor checks the path but before it
+        # opens SQLite. This also avoids racing the two schema initializers.
+        def probe_before_connect(*args, **kwargs):
+            result = subprocess.run([sys.executable, "-c", probe, str(self.path)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            raise InterruptedError("probe complete")
+
+        with patch.object(sqlite3, "connect", side_effect=probe_before_connect):
+            with self.assertRaisesRegex(InterruptedError, "probe complete"):
+                IdentityStore(self.path)
 
     def test_public_or_symlink_store_is_rejected(self):
         self.path.touch(mode=0o644)
