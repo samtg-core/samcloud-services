@@ -572,7 +572,7 @@ class Arbiter:
                WHERE g.resource=? AND h.phase IN ('pending','active') AND e.state='queued'""",
             (resource,))]
 
-    def turn_held(self, resource, now=None, *, for_service=False):
+    def turn_held(self, resource, now=None, *, for_service=False, model=None):
         """Whether a conversation turn on this resource still holds it.
 
         A turn holds the device across all its calls, tool rounds and
@@ -592,7 +592,7 @@ class Arbiter:
         grace = self.stint_policy.idle_grace_seconds if self.stint_policy is not None else None
         cutoff = now - grace if grace is not None else None
         return self.db.execute(
-            """SELECT 1 FROM grants g WHERE g.resource=? AND (
+            """SELECT 1 FROM grants g WHERE g.resource=? AND (? IS NULL OR g.model=?) AND (
                    g.state='uncertain'
                    OR (g.state='granted' AND g.active_execution IS NOT NULL)
                    OR (g.state='granted' AND g.lifetime='work_session'
@@ -603,7 +603,7 @@ class Arbiter:
                        (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
                         AND h.phase IN ('pending','active'))))
                LIMIT 1""",
-            (resource, 1 if for_service else 0, cutoff, cutoff),
+            (resource, model, model, 1 if for_service else 0, cutoff, cutoff),
         ).fetchone() is not None
 
     def _handoff(self, grant, reason, now):

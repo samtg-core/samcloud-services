@@ -390,6 +390,27 @@ class NativeResidencyTest(unittest.IsolatedAsyncioTestCase):
         # reconcile_absent ran only after the process had exited
         self.assertEqual(self.order, [('reconcile', -15)])
 
+    async def test_slow_tool_holds_worker_through_keep_alive_and_lease_renewal(self):
+        from unittest.mock import AsyncMock
+        renewal = AsyncMock()
+        lifecycle = self.lifecycle(renewal=renewal, ttl=600)
+        renewal.register.side_effect = lambda lease: self.now + 600
+        renewal.renew.side_effect = lambda lease: ('lease-1b', self.now + 600)
+        lifecycle.turn_held = lambda: True
+        await self.call(lifecycle, 'first')
+        self.now += 480
+        self.assertTrue(lifecycle.resident_ready())
+        await lifecycle.tick()
+        renewal.renew.assert_awaited_once_with('lease-1')
+        self.assertGreater(lifecycle._next_wake(), self.now)
+        await self.call(lifecycle, 'continuation')
+        self.assertEqual(len(self.worker.starts()), 1)
+        self.now += 480
+        lifecycle.turn_held = lambda: False
+        await lifecycle.tick()
+        self.assertIsNone(lifecycle.resident)
+        self.assertEqual(len(self.worker.stops()), 1)
+
     async def test_rejection_and_failure_paths_still_stop(self):
         from unittest.mock import patch
         from ollama.inference_supervisor import BackendEnded

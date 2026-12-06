@@ -202,6 +202,9 @@ class ManagerCapacitySource:
             from .omlx_client import QueuedWorker
             for model, provider in getattr(runtime.queue, 'providers', {}).items():
                 if isinstance(provider, QueuedWorker):
+                    provider.lifecycle.turn_held = (
+                        lambda model=model: runtime.queue.supervisor.journal.turn_held(
+                            runtime.settings.models[model], model=model, for_service=True))
                     provider.lifecycle.on_resident = (
                         lambda model=model: self.native_resident(model))
 
