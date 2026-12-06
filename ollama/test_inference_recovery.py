@@ -180,3 +180,52 @@ class WaitingConsumerRecovery(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+class StoppedLocalVision(unittest.TestCase):
+    model = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        path = Path(self.tmp.name) / 'queue.sqlite'
+        journal = Arbiter(path)
+        grant = journal.submit('seat', 'one', 'wafer', self.model)
+        self.call = journal.enqueue(grant['id'], 'seat', 'one', {
+            'operation': 'chat', 'body': {'model': self.model, 'stream': False}})
+        journal.dispatch_next('wafer')
+        journal.request_release(grant['id'], 'seat')
+        journal.uncertain(self.call['id'])
+        other = journal.submit('other-seat', 'two', 'wafer', 'another-model')
+        self.next_call = journal.enqueue(other['id'], 'other-seat', 'two', {})
+        journal.close()
+        self.recovery = OfflineRecovery(path)
+        self.addCleanup(self.recovery.close)
+        self.expected = self.recovery.inspect(self.call['id'])
+
+    def settle(self, absent):
+        from unittest.mock import patch
+        with patch('ollama.inference_shared_resource.cold_vision_absent', return_value=absent):
+            return self.recovery.fail_stopped_local_vision(self.expected, model=self.model,
+                operator='test-operator', evidence_sha256='a'*64)
+
+    def test_absence_and_receipt_and_fifo(self):
+        with self.assertRaises(Conflict):
+            self.settle(False)
+        rid = self.settle(True)
+        self.assertEqual(self.recovery.inspect(self.call['id'])['state'], 'failed')
+        journal = self.recovery.journal
+        self.assertEqual(journal.db.execute(
+            'SELECT id FROM backend_attempt_recoveries').fetchone()[0], rid)
+        self.assertEqual(journal.dispatch_next('wafer')['execution']['id'], self.next_call['id'])
+        with self.assertRaises(Conflict):
+            self.settle(True)
+
+    def test_receipt_and_terminal_write_roll_back_together(self):
+        import sqlite3
+        db = self.recovery.journal.db
+        db.execute("CREATE TRIGGER fail_finish BEFORE UPDATE ON executions "
+                   "BEGIN SELECT RAISE(ABORT,'test'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.settle(True)
+        self.assertEqual(self.recovery.inspect(self.call['id']), self.expected)
+        self.assertEqual(db.execute('SELECT count(*) FROM backend_attempt_recoveries').fetchone()[0], 0)
