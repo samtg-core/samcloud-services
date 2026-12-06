@@ -79,6 +79,7 @@ SC_TOKEN = config.SC_TOKEN
 SERVICE_PORT = config.SERVICE_PORT
 SC_VERIFY_URL = config.SC_VERIFY_URL
 SC_REQUIRED_SCOPE = config.SC_REQUIRED_SCOPE
+SC_ALLOWED_SERVICES = config.SC_ALLOWED_SERVICES
 AUTH_CACHE_TTL = config.AUTH_CACHE_TTL
 AUTH_ENABLED = config.AUTH_ENABLED
 
@@ -272,10 +273,12 @@ class SamcloudAuthMiddleware(BaseHTTPMiddleware):
     unauthenticated or out-of-scope requests.
     """
 
-    def __init__(self, app, verify_url: str, required_scope: str):
+    def __init__(self, app, verify_url: str, required_scope: str,
+                 allowed_services=frozenset()):
         super().__init__(app)
         self.verify_url = verify_url
         self.required_scope = required_scope
+        self.allowed_services = frozenset(allowed_services)
         self._cache: dict[str, tuple[float, dict]] = {}  # token_hash -> (expiry, identity)
 
     def _cache_key(self, token: str) -> str:
@@ -344,6 +347,23 @@ class SamcloudAuthMiddleware(BaseHTTPMiddleware):
         if resp.status_code == 401:
             return JSONResponse(status_code=401, content={"detail": "Invalid token"})
         if resp.status_code == 403:
+            # A listed service is admitted on its own token (ticket 1238). The
+            # plane, not the bearer, says which service this is: an unscoped
+            # verify returns token_type and owner_id (the service id).
+            if self.allowed_services:
+                try:
+                    async with httpx.AsyncClient(verify=bound, timeout=10) as client:
+                        plain = await client.get(self.verify_url, headers={"Authorization": token})
+                except Exception as e:
+                    log.warning(f"SAMcloud verify failed: {e}")
+                    return JSONResponse(status_code=502, content={"detail": "Auth service unavailable"})
+                identity = plain.json() if plain.status_code == 200 else {}
+                if (identity.get("valid") is True
+                        and identity.get("token_type") == "service"
+                        and identity.get("owner_id") in self.allowed_services):
+                    self._set_cached(cache_key, identity)
+                    log.info(f"Verified caller: service {identity['owner_id']}")
+                    return await self._authorized(request, identity, call_next)
             return JSONResponse(status_code=403, content={"detail": "Token valid but out of scope"})
         if resp.status_code != 200:
             return JSONResponse(
@@ -471,6 +491,7 @@ app.add_middleware(
     SamcloudAuthMiddleware,
     verify_url=SC_VERIFY_URL,
     required_scope=SC_REQUIRED_SCOPE,
+    allowed_services=SC_ALLOWED_SERVICES,
 )
 
 # Installed explicitly by the service bootstrap once queue admission/ownership
@@ -709,6 +730,7 @@ async def service_docs():
             "method": "SAMcloud token verification",
             "header": "Authorization: Bearer <your-sc-token>",
             "required_scope": SC_REQUIRED_SCOPE,
+            "also_admits_services": sorted(SC_ALLOWED_SERVICES),
             "exempt_paths": list(AUTH_EXEMPT_PATHS),
         },
         "endpoints": {

@@ -115,6 +115,15 @@ unless explicitly forced.
 2. Checks in-memory cache (keyed by token hash, 5 min TTL)
 3. On miss: calls SAMcloud `GET /auth/verify?scope=<required_scope>`
 4. 200 → proceed (caches result), 401 → reject, 403 → out of scope
+5. On 403, if `SC_ALLOWED_SERVICES` lists service ids: calls `GET /auth/verify` again
+   without a scope. A `service` token whose `owner_id` is on the list is admitted and
+   cached, and its queued calls are owned by that service id. Anything else stays 403.
+
+A registered service's token is scoped to its own service, so the group gate refuses
+it. `SC_ALLOWED_SERVICES=wafer-claude/explorer` lets that one web service call this
+gateway with its own token, rather than with a seat's. It reaches nothing else, and it
+can't embed `{"file_id": …}` inputs, because those are read with the caller's bearer
+and a service token can't read plane files.
 
 Exempt paths: `/health`, `/service-docs`
 

@@ -47,6 +47,10 @@ def owner(request):
         return binding['subject']
     caller = getattr(getattr(request, 'state', None), 'caller', None)
     name = caller.get('username') if isinstance(caller, dict) else None
+    if name is None and isinstance(caller, dict) and caller.get('token_type') == 'service':
+        # A service admitted by SC_ALLOWED_SERVICES has no username; its id
+        # (device/name, never a username) owns its queued calls.
+        name = caller.get('owner_id')
     if not isinstance(name, str) or not name.strip():
         # Even a development gateway with AUTH_ENABLED=False may not expose
         # private queue records without an authenticated owner.
