@@ -229,6 +229,10 @@ def _num_ctx_style_map(var: str) -> dict:
 
 OLLAMA_NUM_CTX_MODELS = _num_ctx_style_map("OLLAMA_NUM_CTX_MODELS")
 
+# Per-host lower bounds from a measured resident footprint. Cold admission
+# and the loader both use the Ollama client's estimate.
+OLLAMA_MEMORY_FLOOR_MB_MODELS = _num_ctx_style_map("OLLAMA_MEMORY_FLOOR_MB_MODELS")
+
 
 # --- Which logged rates are trustworthy (ticket #904) ---------------------
 # A quotient of `prompt_eval_count / prompt_eval_duration` can be a prefill

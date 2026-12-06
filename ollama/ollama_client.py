@@ -409,16 +409,17 @@ class OllamaClient:
         beats guessing from the name, which is only used for models we have
         not pulled yet.
         """
+        floor = config.OLLAMA_MEMORY_FLOOR_MB_MODELS.get(self._model_key(model_name), 0)
         try:
             for m in self.list_models():
                 name = m.get("name", "")
                 if name == model_name or name == f"{model_name}:latest":
                     size = int(m.get("size", 0))
                     if size > 0:
-                        return max(1024, round(size / 1024 / 1024))
+                        return max(floor, 1024, round(size / 1024 / 1024))
         except Exception:
             pass
-        return estimate_memory_mb(model_name)
+        return max(floor, estimate_memory_mb(model_name))
 
     # {(name, digest): native_context_length|None} — one /api/show per model
     # per digest. `/api/tags` does not carry the window, so /api/show is the
