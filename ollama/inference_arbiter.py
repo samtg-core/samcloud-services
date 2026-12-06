@@ -100,6 +100,9 @@ class StintPolicy:
     head_wait_seconds: float | None = None
     priority: tuple[tuple[str, str], ...] = ()
 
+    # A public offering may use any of these independently configured backends.
+    worker_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
     PRIORITY_RANK = {'low': 0, 'normal': 1, 'high': 2}
 
     def rank(self, model):
@@ -112,6 +115,18 @@ class StintPolicy:
     def __post_init__(self):
         if type(self.capacity_parallel) is not bool or (self.capacity_parallel and self.parallel_models):
             raise ValueError("choose either capacity-based or legacy model-pair scheduling")
+        groups = self.worker_groups.items() if isinstance(self.worker_groups, Mapping) else self.worker_groups
+        normalized = []
+        claimed = set()
+        for offering, workers in groups:
+            if (not self.capacity_parallel or not isinstance(workers, (list, tuple))
+                    or not workers or workers[0] != offering
+                    or any(not isinstance(name, str) or not name.strip() for name in workers)
+                    or len(set(workers)) != len(workers) or claimed.intersection(workers)):
+                raise ValueError('worker groups require distinct capacity-managed workers headed by the offering')
+            normalized.append((offering, tuple(workers)))
+            claimed.update(workers)
+        object.__setattr__(self, 'worker_groups', tuple(normalized))
         names = self.parallel_models
         if not isinstance(names, (tuple, list)) or (names and
                 (len(names) != 2 or any(not isinstance(n, str) or not n.strip() for n in names)
@@ -261,6 +276,7 @@ class Arbiter:
                 self.db.execute("ALTER TABLE grants ADD COLUMN lifetime TEXT NOT NULL "
                     "DEFAULT 'work_session' CHECK(lifetime IN ('work_session','execution'))")
             for name, declaration in (
+                ('offering', 'TEXT'), ('worker_assigned', 'INTEGER NOT NULL DEFAULT 1'),
                 ('queue_order', 'INTEGER'), ('stint_started', 'REAL'),
                 ('idle_since', 'REAL'), ('yield_requested', 'INTEGER NOT NULL DEFAULT 0'),
                 ('handoff_reason', 'TEXT'),
@@ -364,9 +380,18 @@ class Arbiter:
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
         place = self._parked_place(resource, excluding)
-        return next((row for row in rows if (place is None or row['queue_order'] <= place)
-                     and row['model'] not in skip_models
-                     and (permitted_model is None or permitted_model(resource,row['model']) is True)),None)
+        for row in rows:
+            if place is not None and row['queue_order'] > place:
+                break
+            workers = (row['model'],)
+            if row['offering'] and not row['worker_assigned'] and self.stint_policy:
+                workers = dict(self.stint_policy.worker_groups).get(row['offering'], ())
+            for worker in workers:
+                if worker in skip_models:
+                    continue
+                if permitted_model is None or permitted_model(resource, worker) is True:
+                    return dict(row, model=worker)
+        return None
 
     def set_registry_head(self, resource, model):
         """Capacity source: our model is first in the registry queue (or None).
@@ -391,6 +416,10 @@ class Arbiter:
         model = self.registry_heads.get(resource) if model is None else model
         if model is None:
             return None
+        if self.stint_policy and self.stint_policy.worker_groups:
+            return next((dict(row, model=worker)
+                         for row, worker in self._pending_worker_assignments(resource)
+                         if row['state'] == 'queued' and worker == model), None)
         return self.db.execute("""SELECT g.* FROM grants g WHERE g.resource=? AND g.model=?
             AND g.state='queued' AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id
             AND e.state='queued') ORDER BY g.queue_order LIMIT 1""", (resource, model)).fetchone()
@@ -502,8 +531,26 @@ class Arbiter:
             self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,
                 handoff_reason='idle_grace',updated=? WHERE id=?""", (self._next_order(), now, row['id']))
 
+    def _pending_worker_assignments(self, resource):
+        """Project queued demand onto physical reservations in arrival order."""
+        groups = dict(self.stint_policy.worker_groups)
+        occupied = {r[0] for r in self.db.execute(
+            "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')",
+            (resource,))}
+        for row in self.db.execute("""SELECT g.* FROM grants g
+                WHERE g.resource=? AND g.release_requested=0 AND g.state IN ('queued','granted')
+                AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+                ORDER BY g.queue_order,g.seq""", (resource,)):
+            worker = row['model']
+            if not row['worker_assigned'] and row['offering'] in groups:
+                worker = next((name for name in groups[row['offering']] if name not in occupied), worker)
+            occupied.add(worker)
+            yield row, worker
+
     def pending_models(self, resource):
         """Actual saved inference demand, not an idle requester's affinity."""
+        if self.stint_policy and self.stint_policy.worker_groups:
+            return list(dict.fromkeys(worker for _, worker in self._pending_worker_assignments(resource)))
         return [row['model'] for row in self.db.execute('''SELECT g.model, MIN(e.created) AS first
             FROM executions e JOIN grants g ON g.id=e.grant_id
             WHERE g.resource=? AND e.state='queued' AND g.state IN ('queued','granted')
@@ -702,7 +749,7 @@ class Arbiter:
             old = self.db.execute("SELECT * FROM grants WHERE owner=? AND client_key=?",
                                   (owner, client_key)).fetchone()
             if old:
-                if (old['resource'], old['model'], old['lifetime']) != (resource, model, lifetime):
+                if (old['resource'], old['offering'] or old['model'], old['lifetime']) != (resource, model, lifetime):
                     raise Conflict("idempotency key already names another request")
                 attribution = self.db.execute(
                     'SELECT issuer, subject_id, binding FROM inference_grant_bindings WHERE grant_id=?',
@@ -712,10 +759,12 @@ class Arbiter:
                 return dict(old)
             now = time.time()
             grant_id = uuid.uuid4().hex
+            pooled = self.stint_policy and model in dict(self.stint_policy.worker_groups)
             self.db.execute("""INSERT INTO grants
-                (id,owner,client_key,resource,model,state,created,updated,lifetime,queue_order)
-                VALUES (?,?,?,?,?,'queued',?,?,?,?)""",
-                (grant_id, owner, client_key, resource, model, now, now, lifetime, self._next_order()))
+                (id,owner,client_key,resource,model,state,created,updated,lifetime,queue_order,offering,worker_assigned)
+                VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?)""",
+                (grant_id, owner, client_key, resource, model, now, now, lifetime, self._next_order(),
+                 model if pooled else None, int(not pooled)))
             if runtime_binding is not None:
                 self.db.execute('INSERT INTO inference_grant_bindings VALUES (?, ?, ?, ?)',
                                 (grant_id, runtime_binding['issuer'], runtime_binding['subject_id'],
@@ -730,7 +779,7 @@ class Arbiter:
             raise ValueError('Expected exactly one grant selector')
         field, value = supplied[0]
         join = 'JOIN executions e ON e.grant_id=g.id' if execution_id is not None else ''
-        row = self.db.execute(f"""SELECT g.model, b.issuer, b.subject_id, b.binding FROM grants g
+        row = self.db.execute(f"""SELECT COALESCE(g.offering,g.model) AS model, b.issuer, b.subject_id, b.binding FROM grants g
             {join} LEFT JOIN inference_grant_bindings b ON b.grant_id=g.id
             WHERE g.owner=? AND {field}=?""", (owner, value)).fetchone()
         if row is None and client_key is not None:
@@ -1004,9 +1053,14 @@ class Arbiter:
             (*executions, head['id'], policy.capacity_parallel)).fetchall()
         if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
-        if any(permitted_pair(resource, model, head['model']) is not True for model in active_models):
-            return None
-        return head
+        candidates = (head['model'],)
+        if head['offering'] and not head['worker_assigned']:
+            candidates = dict(policy.worker_groups).get(head['offering'], ())
+        for candidate in candidates:
+            if candidate not in active_models and all(
+                    permitted_pair(resource, model, candidate) is True for model in active_models):
+                return dict(head, model=candidate)
+        return None
 
     def dispatch_next(self, resource, *, permitted_model=None, permitted_pair=None):
         """Supervisor only: atomically own one persisted call before dispatch.
@@ -1121,10 +1175,10 @@ class Arbiter:
                    or self._has_return_credit(grant['id']) else now)
         if grant['handoff_reason'] in ('external_wait', 'external_return') and grant['state'] == 'queued':
             started = grant['stint_started']  # the same turn resumes in its place
-        self.db.execute("""UPDATE grants SET state='granted',active_execution=?,updated=?,parallel_slot=?,
+        self.db.execute("""UPDATE grants SET state='granted',model=?,worker_assigned=1,active_execution=?,updated=?,parallel_slot=?,
             stint_started=?,idle_since=NULL,handoff_reason=CASE WHEN handoff_reason='external_wait'
             THEN 'external_return' ELSE handoff_reason END WHERE id=?""",
-                        (call['id'], now, slot, started if started is not None else now, grant['id']))
+                        (grant['model'], call['id'], now, slot, started if started is not None else now, grant['id']))
         self.db.execute("UPDATE executions SET state='running',wait_reason=NULL,updated=? WHERE id=?", (now, call['id']))
         # Exactly one resumed call gets the return credit. Subsequent calls
         # retain the existing stint/fairness policy, including explicit yields.
@@ -1486,6 +1540,13 @@ class Arbiter:
                       f'{"; ".join(why) or "behind earlier requests"}; '
                       'the model is in the resource queue and holds no memory while it waits')
         with self.transaction():
+            if self.stint_policy and self.stint_policy.worker_groups:
+                self.db.executemany("UPDATE executions SET wait_reason=?,updated=? "
+                    "WHERE state='queued' AND wait_reason IS NOT ? "
+                    "AND (wait_reason IS NULL OR wait_reason LIKE ?) AND grant_id=?",
+                    [(reason, time.time(), reason, self.MEMORY_WAIT + '%', row['id'])
+                     for row, worker in self._pending_worker_assignments(resource) if worker == model])
+                return
             self.db.execute("UPDATE executions SET wait_reason=?,updated=? WHERE state='queued' "
                 "AND wait_reason IS NOT ? AND (wait_reason IS NULL OR wait_reason LIKE ?) "
                 'AND grant_id IN (SELECT id FROM grants WHERE resource=? AND model=?)',

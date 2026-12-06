@@ -90,7 +90,7 @@ class QueueSettings:
             policy = document.get('stint_policy', {})
             if (not isinstance(policy,dict) or
                     set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models','capacity_parallel',
-                                'head_wait_seconds'}):
+                                'head_wait_seconds','worker_groups'}):
                 raise ValueError('explicit service-owned stint policy required')
             binding_required = document.get('binding_required', ())
             exclusive_models = document.get('exclusive_models', ())
@@ -160,6 +160,15 @@ class QueueSettings:
             raise ValueError('parallel models require reservations on the same shared resource')
         if self.stint_policy.capacity_parallel and (not self.shared_queue_enabled or set(reservations) != set(models)):
             raise ValueError('capacity-based concurrency requires explicit reservations for the shared queue')
+        for offering, workers in self.stint_policy.worker_groups:
+            if (offering not in models or any(worker not in models or models[worker] != models[offering]
+                    for worker in workers)):
+                raise ValueError('all workers of an offering must serve the same configured resource')
+            for worker in workers:
+                if ((worker in self.binding_required) != (offering in self.binding_required)
+                        or (worker in self.locked_memory_models) != (offering in self.locked_memory_models)
+                        or worker in exclusive):
+                    raise ValueError('pooled workers require matching access and shared memory policies')
         if (self.shared_queue_wait_s is not None and
                 (type(self.shared_queue_wait_s) is not int or self.shared_queue_wait_s <= 0)):
             raise ValueError('shared queue requires explicit positive metadata wait')
@@ -332,6 +341,13 @@ class QueueStartup:
                 raise ValueError('oMLX startup requires a unique worker and explicit shared-queue budget')
             models.add(model)
             ports.add(worker.binding.port)
+        native_workers = dict(self.omlx_workers)
+        for offering, members in self.settings.stint_policy.worker_groups:
+            if not set(members) <= models:
+                raise ValueError('every pooled worker must have a configured native backend')
+            reference = native_workers[offering].inference_profile()
+            if any(native_workers[name].inference_profile() != reference for name in members):
+                raise ValueError('pooled workers must have the same native inference profile')
         if set(self.settings.locked_memory_models) - models:
             raise ValueError('Locked memory admission requires a configured native oMLX worker')
         manager = service.mgr

@@ -54,6 +54,15 @@ def owner(request):
     return name
 
 
+def public_grant(row):
+    result = dict(row)
+    offering = result.pop('offering', None)
+    result.pop('worker_assigned', None)
+    if offering:
+        result['model'] = offering
+    return result
+
+
 def public_call(row):
     # Input prompts remain in the private journal, not incidental status reads.
     result = {k: row[k] for k in ('id', 'grant_id', 'state', 'created', 'updated')}
@@ -116,13 +125,15 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         attribution = {k: binding[k] for k in ('issuer', 'subject_id', 'binding')} if binding else None
         grant = invoke(lambda: supervisor.journal.submit(identity, body.key, resource, model,
                                                          body.lifetime, runtime_binding=attribution))
+        grant = public_grant(grant)
         return {**grant, 'runtime_binding': binding} if binding else grant
 
     @router.post('/yield')
     async def lifecycle_yield(body: LifecycleYield, request: Request):
         identity = checked_owner(request, client_key=body.grant_key)
-        return invoke(lambda: supervisor.yield_by_key(identity, body.grant_key, body.expected_call_key,
-                                                      terminal_turn=body.terminal_turn))
+        grant = invoke(lambda: supervisor.yield_by_key(identity, body.grant_key, body.expected_call_key,
+                                                       terminal_turn=body.terminal_turn))
+        return public_grant(grant)
 
     @router.post('/grants/yield')
     async def owner_gone(body: OwnerGone, request: Request):
@@ -135,15 +146,15 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
 
     @router.get('/grants/{grant_id}')
     async def grant(grant_id: str, request: Request):
-        return invoke(supervisor.journal.get, grant_id, checked_owner(request, grant_id=grant_id))
+        return public_grant(invoke(supervisor.journal.get, grant_id, checked_owner(request, grant_id=grant_id)))
 
     @router.post('/grants/{grant_id}/release')
     async def release(grant_id: str, request: Request):
-        return invoke(supervisor.release, grant_id, checked_owner(request, grant_id=grant_id))
+        return public_grant(invoke(supervisor.release, grant_id, checked_owner(request, grant_id=grant_id)))
 
     @router.post('/grants/{grant_id}/yield')
     async def yield_grant(grant_id: str, request: Request):
-        return invoke(supervisor.yield_grant, grant_id, checked_owner(request, grant_id=grant_id))
+        return public_grant(invoke(supervisor.yield_grant, grant_id, checked_owner(request, grant_id=grant_id)))
 
     @router.post('/grants/{grant_id}/executions', status_code=202)
     async def enqueue(grant_id: str, body: CallRequest, request: Request):
@@ -151,7 +162,7 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         for key in body.yield_grant_keys:
             checked_owner(request, client_key=key)
         grant = invoke(supervisor.journal.get, grant_id, identity)
-        canonical = invoke(validate_call, grant['model'], body.request)
+        canonical = invoke(validate_call, grant.get('offering') or grant['model'], body.request)
         call = invoke(lambda: supervisor.journal.enqueue(grant_id, identity, body.key, canonical,
                                                         yield_grant_keys=body.yield_grant_keys))
         supervisor.pump(grant['resource'])

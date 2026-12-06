@@ -172,6 +172,9 @@ class GatewayQueue:
         provider = self.providers.get(grant['model'])
         if provider is not None:
             return await provider.execute(grant, call)
+        if grant.get('offering'):
+            raise BackendEnded({'kind': 'error', 'status': 503,
+                                'detail': 'Assigned native worker unavailable'})
         if call['operation']=='transcription':
             return await self.execute_transcription(grant,call['body'])
         if call['operation']=='embedding':

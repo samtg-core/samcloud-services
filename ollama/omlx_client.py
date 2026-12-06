@@ -537,6 +537,17 @@ class LocalWorkerProcess:
         self.execution = None
         self.process = None
 
+    def inference_profile(self):
+        """Compare model, engine and launch options independently of replica location."""
+        args = iter(self.command)
+        profile = []
+        for arg in args:
+            profile.append(arg)
+            if arg in ('--port', '--cache-dir'):
+                if next(args, None) is None:
+                    raise ValueError('worker launch option requires a value')
+        return self.binding.protocol, self.binding.model, tuple(profile)
+
     async def start(self, execution, lease):
         if not lease or self.execution is not None:
             raise RuntimeError('Worker already owned or lease missing')
