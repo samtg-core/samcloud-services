@@ -214,6 +214,41 @@ class CapacityAdmission(unittest.TestCase):
         self.assertEqual(self.journal.get(child['id'], 'seat')['state'], 'released')
         self.assertEqual(self.journal.get(parent, 'seat')['handoff_reason'], 'dependency_return')
 
+    def test_same_worker_dependency_returns_before_unrelated_borrower(self):
+        self.enqueue('a', 'active-peer')
+        self.dispatch()
+        parent, first = self.enqueue('b', 'parent')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        _, waiting = self.enqueue('b', 'later')
+        child = self.journal.submit('seat', 'child', 'gpu-0', 'b', lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'seat', 'child-call', {'operation': 'chat'},
+                                    yield_grant_keys=('parent',))
+        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.journal.finish(call['id'], {'answer': 'done'})
+        self.assertIsNone(self.dispatch())  # parent has not sent its next POST yet
+        follow = self.journal.enqueue(parent, 'seat', 'resume', {'operation': 'chat'})
+        self.assertIsNone(self.dispatch(None))  # capacity still needs confirmation
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.journal.finish(follow['id'], {'answer': 'done'})
+        self.assertEqual(self.dispatch()['execution']['id'], waiting)
+
+    def test_returned_worker_is_free_when_parent_yields_without_another_post(self):
+        parent, first = self.enqueue('a', 'parent')
+        self.dispatch()
+        self.enqueue('b', 'active-peer')
+        self.dispatch()
+        self.journal.finish(first, {'choices': [{'finish_reason': 'tool_calls'}]})
+        _, waiting = self.enqueue('a', 'later')
+        child = self.journal.submit('seat', 'child', 'gpu-0', 'a', lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'seat', 'child-call', {'operation': 'chat'},
+                                    yield_grant_keys=('parent',))
+        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.journal.finish(call['id'], {'answer': 'done'})
+        self.assertIsNone(self.dispatch())
+        self.journal.request_yield(parent, 'seat')
+        self.assertEqual(self.dispatch()['execution']['id'], waiting)
+
     def test_different_offering_child_waits_for_peer_handoff(self):
         _, first = self.enqueue('a', 'parent')
         peer, other = self.enqueue('b', 'peer')
