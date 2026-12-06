@@ -948,6 +948,12 @@ class Arbiter:
                             "WHERE parent_grant_id=? AND phase='returned'", (parent['id'],))
                         if self.db.execute("SELECT 1 FROM dependency_continuations "
                                 "WHERE parent_grant_id=? AND phase!='closed'", (parent['id'],)).fetchone() is None:
+                            # Preserve the parent's physical worker for a same-offering tool.
+                            # Record it before the capacity source stages the child's demand.
+                            if (not grant['worker_assigned'] and grant['offering']
+                                    and grant['offering'] == (parent['offering'] or parent['model'])):
+                                self.db.execute('UPDATE grants SET model=?,worker_assigned=1 WHERE id=?',
+                                                (parent['model'], grant_id))
                             self.db.execute('INSERT INTO dependency_continuations VALUES(?,?,?,?)',
                                 (execution_id, parent['id'], parent['queue_order'], 'pending'))
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))

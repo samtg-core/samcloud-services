@@ -42,6 +42,53 @@ class OfferingWorkers(unittest.TestCase):
             next_grant = dispatch()['grant']
             self.assertEqual((next_grant['owner'], next_grant['model']), ('second-owner', 'third'))
 
+    def test_second_workers_child_and_parent_keep_affinity_through_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'queue.sqlite'
+            policy = StintPolicy(capacity_parallel=True, worker_groups={'dflash': ['dflash', 'second']})
+            journal = Arbiter(path, stint_policy=policy)
+
+            def start(owner, key, *, child=False):
+                grant = journal.submit(owner, key, 'gpu-0', 'dflash',
+                                       lifetime='execution' if child else 'work_session')
+                call = journal.enqueue(grant['id'], owner, key, {'operation': 'chat'},
+                                       yield_grant_keys=('parent',) if child else ())
+                return grant, call
+
+            def dispatch():
+                return journal.dispatch_next('gpu-0', permitted_model=lambda *_: True,
+                                             permitted_pair=lambda *_: True)
+
+            peer, first = start('peer', 'one')
+            dispatch()
+            parent, second = start('producer', 'parent')
+            self.assertEqual(dispatch()['grant']['model'], 'second')
+            for call in (first, second):
+                journal.finish(call['id'], {'choices': [{'finish_reason': 'tool_calls'}]})
+            child, expected = start('producer', 'tool', child=True)
+            self.assertEqual(journal.pending_models('gpu-0'), ['second'])
+            self.assertEqual(journal.dependency_models('gpu-0'), ['second'])
+            dispatched = dispatch()
+            self.assertIsNotNone(dispatched)
+            self.assertEqual(dispatched['execution']['id'], expected['id'])
+            self.assertEqual(dispatched['grant']['model'], 'second')
+            journal.finish(expected['id'], {'answer': 'ok'})
+            resumed = journal.enqueue(parent['id'], 'producer', 'resume', {'operation': 'chat'})
+            item = dispatch()
+            self.assertEqual(item['execution']['id'], resumed['id'])
+            self.assertEqual(item['grant']['model'], 'second')
+            journal.close()
+            journal = Arbiter(path, stint_policy=policy)
+            self.addCleanup(journal.close)
+            journal.quarantine_running()
+            self.assertEqual(journal.get(child['id'], 'producer')['state'], 'released')
+            saved = journal.get(parent['id'], 'producer')
+            self.assertEqual((saved['state'], saved['model'], saved['offering']),
+                             ('uncertain', 'second', 'dflash'))
+            self.assertEqual(journal.get(peer['id'], 'peer')['state'], 'granted')
+            start('later', 'later')
+            self.assertIsNone(dispatch())
+
     def test_second_owner_runs_while_first_owners_tool_keeps_its_grant(self):
         with tempfile.TemporaryDirectory() as directory:
             journal = Arbiter(Path(directory) / 'queue.sqlite',
