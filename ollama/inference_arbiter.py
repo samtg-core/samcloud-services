@@ -652,6 +652,9 @@ class Arbiter:
         return self.db.execute(
             """SELECT 1 FROM grants g WHERE g.resource=? AND (? IS NULL OR g.model=?) AND (
                    g.state='uncertain'
+                   OR (? AND g.state='queued' AND g.release_requested=0
+                       AND g.handoff_reason IN ('external_wait','external_return')
+                       AND (g.idle_since IS NULL OR ? IS NULL OR g.idle_since > ?))
                    OR (g.state='granted' AND g.active_execution IS NOT NULL)
                    OR (g.state='granted' AND g.lifetime='work_session'
                        AND g.release_requested=0 AND g.yield_requested=0
@@ -661,7 +664,8 @@ class Arbiter:
                        (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
                         AND h.phase IN ('pending','active'))))
                LIMIT 1""",
-            (resource, model, model, 1 if for_service else 0, cutoff, cutoff),
+            (resource, model, model, model is not None and not for_service, cutoff, cutoff,
+             1 if for_service else 0, cutoff, cutoff),
         ).fetchone() is not None
 
     def _handoff(self, grant, reason, now):
