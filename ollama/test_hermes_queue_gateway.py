@@ -22,6 +22,25 @@ class TerminalReceipt(unittest.TestCase):
                 self.assertIs(observed(agent), result)
                 self.assertEqual(events, [])
 
+    def test_partial_return_publishes_like_a_failure(self):
+        # Hermes' truncated-tool-call refusal returns {'completed': False, 'partial': True}
+        # around finalize_turn; on 7 Dec such a turn held an Obelisk worker for six hours.
+        for result in ({'completed': False, 'partial': True}, {'completed': False, 'failed': True}):
+            with self.subTest(result=result):
+                agent = SimpleNamespace(session_id='session', _relay_pending_turn_id='turn',
+                                        _current_turn_id='turn', provider='samcloud-queue-stint')
+                events = []
+                self.assertIs(observe_turn(lambda agent: result, lambda *a: events.append(a))(agent), result)
+                self.assertEqual(events, [('session', 'turn')])
+
+    def test_completed_return_leaves_the_hook_path_alone(self):
+        result = {'completed': True, 'final_response': 'done'}
+        agent = SimpleNamespace(session_id='session', _relay_pending_turn_id='turn',
+                                _current_turn_id='turn', provider='samcloud-queue-stint')
+        events = []
+        observe_turn(lambda agent: result, lambda *a: events.append(a))(agent)
+        self.assertEqual(events, [])
+
     def test_observer_preserves_native_failure_if_receipt_store_is_unavailable(self):
         result = {'failed': True}
         agent = SimpleNamespace(session_id='session', _relay_pending_turn_id='turn',

@@ -15,7 +15,9 @@ def observe_turn(run, record):
         session = getattr(agent, 'session_id', None)
         turn = getattr(agent, '_relay_pending_turn_id', None)
         result = run(agent, *args, **kwargs)
-        if (isinstance(result, dict) and result.get('failed') is True
+        # A failed turn and a partial one (Hermes' truncation refusal, ticket 1271)
+        # both return around finalize_turn, so neither reaches the post-LLM hook.
+        if (isinstance(result, dict) and (result.get('failed') is True or result.get('partial') is True)
                 and isinstance(session, str) and session and isinstance(turn, str) and turn
                 and getattr(agent, '_current_turn_id', None) == turn
                 and not getattr(agent, '_persist_disabled', False)
