@@ -6,6 +6,7 @@ headroom and aggregate device use, and does NOT credit cached provider sizes.
 These are admission observations, not a guarantee of future allocation peaks.
 """
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime
 import logging
 import time
@@ -47,8 +48,13 @@ def _holders(registry,own_service):
 
 
 
-def registry_head(registry, *, service, owner, reservations, releasable_leases):
-    """Our model that is first in the registry queue and only our own releasable leases keep out.
+@dataclass(frozen=True)
+class ExternalHead:
+    queued_at: float
+
+
+def registry_head(registry, *, service, owner, reservations, releasable_leases, include_external=False):
+    """Return the queued model, or an ExternalHead when requested, that our leases can unblock.
 
     reservations: {model: initial reservation row} for models on this resource;
     releasable_leases: lease IDs this gateway frees on its own: our native
@@ -67,14 +73,29 @@ def registry_head(registry, *, service, owner, reservations, releasable_leases):
     queue = registry.get('queue')
     head = next((row for row in queue if isinstance(row, dict) and row.get('position') == 1),
                 None) if isinstance(queue, list) else None
-    if head is None or head.get('service_id') != service or head.get('agent_id') != owner:
+    if head is None or not head.get('lease_id'):
         return None
     if any(row and row.get('state') == 'reserved' for row in reservations.values()):
         return None
-    model = next((name for name, row in reservations.items() if row and row.get('state') == 'queued'
-                  and row.get('lease_id') == head.get('lease_id')), None)
+    if head.get('service_id') == service:
+        if head.get('agent_id') != owner:
+            return None
+        candidate = next((name for name, row in reservations.items()
+                          if row and row.get('state') == 'queued' and row.get('lease_id') == head['lease_id']), None)
+    else:
+        if not include_external or not head.get('agent_id'):
+            return None
+        # External jobs have no local journal grant. Use their recorded queue
+        # arrival, including across reconnects, never the time we noticed them.
+        try:
+            queued = datetime.fromisoformat(head['queued_at'].replace('Z', '+00:00'))
+            if queued.tzinfo is None:
+                return None
+            candidate = ExternalHead(queued.timestamp())
+        except (KeyError, ValueError, AttributeError, OverflowError):
+            return None
     leases, unsettled = registry.get('leases'), registry.get('unsettled', [])
-    if model is None or not isinstance(leases, list) or not isinstance(unsettled, list):
+    if candidate is None or not isinstance(leases, list) or not isinstance(unsettled, list):
         return None
     if unsettled and (head.get('exclusive') or any(
             not isinstance(row, dict) or row.get('exclusive') or type(row.get('memory_mb')) is not int
@@ -90,12 +111,14 @@ def registry_head(registry, *, service, owner, reservations, releasable_leases):
     if not own or any(row.get('id') not in releasable_leases for row in own):
         return None
     if head.get('exclusive'):
-        return None if foreign else model
+        return None if foreign else candidate
     if any(row.get('exclusive') for row in foreign):
         return None  # a foreign exclusive holds the whole pool, whatever available says
     need, available = head.get('memory_mb'), registry.get('available_memory_mb')
     if type(need) is not int or type(available) is not int:
         return None
+    if isinstance(candidate, ExternalHead) and available >= need and not any(row.get('exclusive') for row in own):
+        return None  # these resident workers and the external job can coexist
     freeable = 0
     for row in own:
         mb = row.get('memory_mb')
@@ -109,7 +132,7 @@ def registry_head(registry, *, service, owner, reservations, releasable_leases):
         if type(mb) is not int:
             return None
         freeable += mb
-    return model if available + freeable >= need else None
+    return candidate if available + freeable >= need else None
 
 
 def manager_residents(runtime, resource):
@@ -120,8 +143,8 @@ def manager_residents(runtime, resource):
             if models.get(name) == resource}
 
 
-def own_registry_head(runtime, lifecycles, resource, registry):
-    """(head model or None, reservations) for one registry view of this resource.
+def observed_registry_head(runtime, lifecycles, resource, registry, *, include_external=False):
+    """Return the proved queue head and the reservations used to identify it.
 
     lifecycles: (model, native lifecycle) pairs on the resource. Their resident
     and mid-turn leases, and our manager-resident models' exact leases, are
@@ -139,7 +162,7 @@ def own_registry_head(runtime, lifecycles, resource, registry):
     reservations = {model: initial.snapshot(model)
                     for model, target in runtime.settings.models.items() if target == resource}
     head = registry_head(registry, service=initial.service, owner=initial.owner,
-                         reservations=reservations, releasable_leases=releasable)
+                         reservations=reservations, releasable_leases=releasable, include_external=include_external)
     return head, reservations
 
 
@@ -283,13 +306,16 @@ class ManagerCapacitySource:
                 lifecycle.request_release('capacity_for_other_model')
 
     def publish_registry_head(self, resource):
-        """Tell the arbiter which of our models the registry serves next, if only leases we can free block it."""
+        """Publish the registry head we can unblock so the arbiter can order fresh turns."""
         journal = self.runtime.queue.supervisor.journal
-        head, _ = own_registry_head(self.runtime, self.native_lifecycles(resource), resource,
-                                   self.registry_views.get(resource))
-        if head != journal.registry_heads.get(resource):
-            log.info('Registry head resource=%s model=%s', resource, head)
-        journal.set_registry_head(resource, head)
+        head, _ = observed_registry_head(self.runtime, self.native_lifecycles(resource), resource,
+                                         self.registry_views.get(resource), include_external=True)
+        if isinstance(head, ExternalHead):
+            journal.set_registry_head(resource, None, foreign_at=head.queued_at)
+        else:
+            if head != journal.registry_heads.get(resource):
+                log.info('Registry head resource=%s model=%s', resource, head)
+            journal.set_registry_head(resource, head)
 
     def resident_head_release(self, resource, registry):
         """The registry head that only our Ollama residency keeps out, when freeing it passes nobody.
@@ -314,7 +340,7 @@ class ManagerCapacitySource:
         if not residents:
             return None
         natives = dict(self.native_lifecycles(resource))
-        head, reservations = own_registry_head(self.runtime, natives.items(), resource, registry)
+        head, reservations = observed_registry_head(self.runtime, natives.items(), resource, registry)
         if head is None or head in residents:
             return None
         native = natives.get(head)
