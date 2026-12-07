@@ -49,6 +49,37 @@ class OfferingWorkers(unittest.TestCase):
                 journal.enqueue(gid, owner, 'after-tool', {'operation': 'chat'})
                 self.assertEqual(journal.dispatch_next('gpu', **allowed)['grant']['model'], expected)
 
+    def test_parked_worker_keeps_turn_while_ready_sibling_serves_oldest_compatible_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = StintPolicy(capacity_parallel=True, worker_groups={'main': ['main', 'replica']})
+            journal = Arbiter(Path(directory) / 'queue.sqlite', stint_policy=policy)
+            self.addCleanup(journal.close)
+            def enqueue(owner, model):
+                grant = journal.submit(owner, 'turn', 'gpu', model)
+                call = journal.enqueue(grant['id'], owner, 'first', {'operation': 'chat'})
+                return grant, call
+
+            creative, first = enqueue('creative', 'replica')
+            journal.dispatch_next('gpu')
+            journal.finish(first['id'], {'choices': [{'finish_reason': 'tool_calls'}]})
+            parked = journal.yield_by_key('creative', 'turn', 'first')
+            journal.dispatch_next('gpu', permitted_model=lambda *_: False)
+            _, pinned = enqueue('old-client', 'replica')
+            _, oldest = enqueue('producer', 'main')
+            _, later = enqueue('samcloud', 'main')
+            self.assertIsNone(journal.dispatch_next('gpu', permitted_model=lambda *_: False))
+            item = journal.dispatch_next('gpu', permitted_model=lambda *_: True)
+            self.assertEqual((item['execution']['id'], item['grant']['model']), (oldest['id'], 'main'))
+            self.assertIsNone(journal.dispatch_next('gpu', permitted_pair=lambda *_: True))
+            saved = journal.get(creative['id'], 'creative')
+            self.assertEqual((saved['queue_order'], saved['handoff_reason']),
+                             (parked['queue_order'], 'external_wait'))
+            resumed = journal.enqueue(creative['id'], 'creative', 'resumed', {'operation': 'chat'})
+            item = journal.dispatch_next('gpu', permitted_pair=lambda *_: True)
+            self.assertEqual((item['execution']['id'], item['grant']['model']), (resumed['id'], 'replica'))
+            for owner, call in [('old-client', pinned), ('samcloud', later)]:
+                self.assertEqual(journal.execution(call['id'], owner)['state'], 'queued')
+
     def test_earliest_turn_uses_third_worker_when_second_cannot_fit(self):
         with tempfile.TemporaryDirectory() as directory:
             policy = StintPolicy(capacity_parallel=True,

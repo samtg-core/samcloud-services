@@ -396,17 +396,15 @@ class Arbiter:
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
         if external_arrival is None:
             external_arrival = self.foreign_head_arrivals.get(resource)
-        place = self._parked_place(resource, excluding)
+        parked = self._parked_workers(resource, excluding)
         for row in rows:
-            if place is not None and row['queue_order'] > place:
-                break
             if self._passes_external_head(external_arrival, row):
                 continue
             workers = (row['model'],)
             if row['offering'] and not row['worker_assigned'] and self.stint_policy:
                 workers = dict(self.stint_policy.worker_groups).get(row['offering'], workers)
             for worker in workers:
-                if worker in skip_models:
+                if worker in skip_models or not self._past_parked_worker(row, worker, parked):
                     continue
                 if permitted_model is None or permitted_model(resource, worker) is True:
                     return dict(row, model=worker)
@@ -556,21 +554,27 @@ class Arbiter:
             return None
         return (time.time() if now is None else now) - grace
 
-    def _parked_place(self, resource, excluding=''):
-        """Queue place a parked turn keeps while its own job has the device.
-
-        A turn waiting on its own external job (an image or render lease) gave
-        the device to that job, not its place to other conversations. Nothing
-        queued behind it starts until it returns, yields or is released. With
-        an idle grace configured, the place also lapses with the grace; with
-        none (the default), there is no clock: a long job is genuine work.
-        """
+    def _parked_workers(self, resource, excluding=''):
         cutoff = self._parked_cutoff()
-        row = self.db.execute("""SELECT MIN(queue_order) FROM grants WHERE resource=? AND id!=?
+        return self.db.execute("""SELECT queue_order,model FROM grants WHERE resource=? AND id!=?
             AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
-            AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))""",
-            (resource, excluding, cutoff, cutoff)).fetchone()
-        return row[0] if row else None
+            AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))
+            ORDER BY queue_order""", (resource, excluding, cutoff, cutoff)).fetchall()
+
+    def _parked_place(self, resource, excluding=''):
+        workers = self._parked_workers(resource, excluding)
+        return workers[0]['queue_order'] if workers else None
+
+    def _past_parked_worker(self, row, worker, parked):
+        """A parked turn keeps its worker. A sibling of the same offering can serve independently."""
+        for holder in parked:
+            if holder['queue_order'] >= row['queue_order']:
+                break
+            groups = self.stint_policy.worker_groups if self.stint_policy else ()
+            if worker == holder['model'] or not any(
+                    worker in members and holder['model'] in members for _, members in groups):
+                return False
+        return True
 
     def _expire_parked(self, resource, now):
         """A parked turn whose grace lapsed loses its place, like any idle turn."""
@@ -589,13 +593,15 @@ class Arbiter:
         occupied = {r[0] for r in self.db.execute(
             "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')",
             (resource,))}
+        parked = self._parked_workers(resource)
         for row in self.db.execute("""SELECT g.* FROM grants g
                 WHERE g.resource=? AND g.release_requested=0 AND g.state IN ('queued','granted')
                 AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
                 ORDER BY g.queue_order,g.seq""", (resource,)):
             worker = row['model']
             if not row['worker_assigned'] and row['offering'] in groups:
-                worker = next((name for name in groups[row['offering']] if name not in occupied), worker)
+                worker = next((name for name in groups[row['offering']] if name not in occupied
+                               and self._past_parked_worker(row, name, parked)), worker)
             occupied.add(worker)
             yield row, worker
 
@@ -1130,8 +1136,9 @@ class Arbiter:
         candidates = (head['model'],)
         if head['offering'] and not head['worker_assigned']:
             candidates = dict(policy.worker_groups).get(head['offering'], candidates)
+        parked = self._parked_workers(resource) if continuation is None else ()
         for candidate in candidates:
-            if candidate not in active_models and all(
+            if candidate not in active_models and self._past_parked_worker(head, candidate, parked) and all(
                     permitted_pair(resource, model, candidate) is True for model in active_models):
                 return dict(head, model=candidate)
         return None
