@@ -25,17 +25,32 @@ class LifecycleOutbox(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.temp.cleanup()
 
-    def turn(self, session='session', turn='turn', row=1, api='', tools=('tool',)):
+    def turn(self, session='session', turn='turn', row=1, api='', tools=('tool',), resource=None):
         self.host.pre_api_request(session_id=session, turn_id=turn,
             api_request_id=api,
             conversation_history=[{'role': 'user', '_row_id': row, 'content': 'private text'}])
         keys = self.host.main_stint_keys({'model': 'qwen', 'messages': ['private text']})
         # This fixture models a successfully accepted API call before its response.
-        keys.on_accepted(SimpleNamespace(grant_id='fixture-grant', execution_id=keys.call_key))
+        keys.on_accepted(SimpleNamespace(grant_id='fixture-grant', execution_id=keys.call_key, resource=resource))
         self.host.post_api_request()
         if api:
             self.host.complete_api(session,turn,api,tools)
         return keys
+
+    async def test_remote_tool_retains_parent_but_local_sibling_can_yield(self):
+        keys = self.turn(api='api', tools=('remote','local'), resource='obelisk/gpu-0')
+        host = HostBindings(self.path, 'own-profile')
+        self.assertEqual(host.dependency_wait_on_device('session','turn','api','invented',device='slice'),0)
+        self.assertEqual(host.dependency_wait_on_device('session','turn','api','remote',device='slice'),1)
+        self.assertEqual(host.pending_events(),[])
+        self.assertEqual(host.dependency_wait_on_device('session','turn','api','local',device='obelisk'),1)
+        self.assertEqual(host.dependency_wait_on_device('session','turn','api','remote',device='slice'),1)
+        self.assertEqual([e['expected_call_key'] for e in host.pending_events()],[keys.call_key])
+
+    async def test_old_intake_without_device_keeps_same_device_progress_path(self):
+        keys = self.turn(api='api')
+        self.assertEqual(self.host.dependency_wait_on_device('session','turn','api','tool',device='slice'),1)
+        self.assertEqual(self.host.pending_events()[0]['expected_call_key'], keys.call_key)
 
     async def test_refused_attempt_can_recover_same_api_but_cannot_yield_before_success(self):
         self.host.pre_api_request(session_id='session',turn_id='turn',api_request_id='api',
