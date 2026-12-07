@@ -521,6 +521,19 @@ class Arbiter:
     def _passes_external_head(self, arrival, candidate):
         if arrival is None or self._has_return_credit(candidate['id']):
             return False
+        # A queued execution may be the admitted turn's own compaction call.
+        # Its parent already lent it the worker and place before parking.
+        if candidate['lifetime'] == 'execution' and self.db.execute("""
+            SELECT 1 FROM dependency_continuations h
+            JOIN executions e ON e.id=h.execution_id
+            JOIN grants p ON p.id=h.parent_grant_id
+            WHERE e.grant_id=? AND e.state='queued' AND h.phase='active'
+              AND p.state='queued' AND p.handoff_reason='dependency_wait'
+              AND p.owner=? AND p.resource=? AND p.model=?
+              AND h.parent_queue_order=?""",
+            (candidate['id'], candidate['owner'], candidate['resource'],
+             candidate['model'], candidate['queue_order'])).fetchone():
+            return False
         # A grant can belong to one conversation for days. Its creation
         # predates most external jobs even when its next turn is brand new.
         first = self.db.execute("SELECT MIN(created) FROM executions WHERE grant_id=? AND state='queued'",

@@ -135,6 +135,8 @@ class OfferingWorkers(unittest.TestCase):
             journal.close()
             journal = Arbiter(path, stint_policy=policy)
             self.addCleanup(journal.close)
+            # A whole-device caller arrived while this turn owned the worker.
+            journal.set_registry_head('gpu', None, foreign_at=journal.execution(first['id'], 'producer')['created'])
             self.assertIsNone(journal.dispatch_next('gpu', permitted_pair=lambda *_: False))
             item = journal.dispatch_next('gpu', **allowed)
             self.assertEqual((item['execution']['id'], item['grant']['model']), (call['id'], 'replica'))
@@ -142,6 +144,12 @@ class OfferingWorkers(unittest.TestCase):
             resumed = journal.enqueue(parent['id'], 'producer', 'next', {'operation': 'chat'})
             self.assertEqual(journal.dispatch_next('gpu', **allowed)['execution']['id'], resumed['id'])
             self.assertEqual(journal.execution(peer_call['id'], 'first')['state'], 'running')
+
+            journal.finish(resumed['id'], {'answer': 'done'})
+            journal.yield_by_key('producer', 'parent', 'next', terminal_turn=True)
+            fresh = journal.enqueue(parent['id'], 'producer', 'fresh', {'operation': 'chat'})
+            self.assertIsNone(journal.dispatch_next('gpu', **allowed))
+            self.assertEqual(journal.execution(fresh['id'], 'producer')['state'], 'queued')
 
     def test_queued_request_survives_disabling_pool_before_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
