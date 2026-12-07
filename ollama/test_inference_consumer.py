@@ -93,6 +93,8 @@ class ConsumerContract(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await reader
         # Caller persisted handle or logical keys; both recover the same work.
+        self.assertEqual(job.resource, "gpu")
+        self.assertEqual(set(job.as_dict()), {"grant_id", "execution_id"})
         restored = Job(**json.loads(json.dumps(job.as_dict())))
         new = DurableConsumer(self.http, poll_interval=.005)
         self.assertEqual(await self.submit(new), restored)

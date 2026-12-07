@@ -292,10 +292,13 @@ class HostBindings:
             store.close()
 
     def dependency_wait(self, session_id, turn_id, api_request_id, tool_call_id):
+        return self.dependency_wait_on_device(session_id, turn_id, api_request_id, tool_call_id, device=None)
+
+    def dependency_wait_on_device(self, session_id, turn_id, api_request_id, tool_call_id, *, device):
         store = IdentityStore(self.path)
         try:
-            return store.dependency_wait(owner_scope(self.scope,session_id),
-                                         turn_id,api_request_id,tool_call_id)
+            return store.dependency_wait(owner_scope(self.scope, session_id),
+                                         turn_id, api_request_id, tool_call_id, device=device)
         finally:
             store.close()
 

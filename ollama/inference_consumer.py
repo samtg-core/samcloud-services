@@ -12,9 +12,10 @@ Uncertain compute is nonterminal: observers retain the same job and wait for
 explicit service reconciliation, never resubmit it or infer failure from age.
 """
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 import inspect
 import math
+from typing import Optional
 
 import httpx
 
@@ -24,8 +25,10 @@ class Job:
     grant_id: str
     execution_id: str
 
+    resource: Optional[str] = field(default=None, compare=False, repr=False)
+
     def as_dict(self):
-        return asdict(self)
+        return {"grant_id": self.grant_id, "execution_id": self.execution_id}
 
 
 class ExecutionStopped(RuntimeError):
@@ -107,7 +110,7 @@ class DurableConsumer:
         if yield_grant_keys:
             body['yield_grant_keys'] = list(yield_grant_keys)
         call = await self._request('POST', '/grants/' + grant['id'] + '/executions', json=body)
-        return Job(grant['id'], call['id'])
+        return Job(grant['id'], call['id'], resource=grant.get('resource'))
 
     async def reattach(self, grant_id, execution_id):
         """Read an exact acknowledged job under the caller's auth; no submit/admission.

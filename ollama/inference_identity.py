@@ -108,6 +108,9 @@ class IdentityStore:
                 grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
                 grant_id TEXT NOT NULL, execution_id TEXT NOT NULL,
                 PRIMARY KEY(scope,turn_id,grant_key,call_key));
+            CREATE TABLE IF NOT EXISTS accepted_call_device (
+                scope TEXT NOT NULL, grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
+                device TEXT NOT NULL, PRIMARY KEY(scope,grant_key,call_key));
             CREATE TABLE IF NOT EXISTS turn_call (
                 scope TEXT NOT NULL, turn_id TEXT NOT NULL,
                 grant_key TEXT NOT NULL, call_key TEXT NOT NULL,
@@ -263,6 +266,17 @@ class IdentityStore:
                     raise Conflict('intake receipt changed its exact service identity')
                 self.db.execute('INSERT OR IGNORE INTO accepted_native_call VALUES(?,?,?,?,?,?)',
                     (scope,turn_id,keys.grant_key,keys.call_key,job.grant_id,job.execution_id))
+                resource = getattr(job, 'resource', None)
+                if isinstance(resource, str) and resource.count('/') == 1:
+                    device, name = resource.split('/')
+                    if device and name:
+                        self.db.execute('INSERT OR IGNORE INTO accepted_call_device VALUES(?,?,?,?)',
+                                        (scope, keys.grant_key, keys.call_key, device))
+                        saved, = self.db.execute('SELECT device FROM accepted_call_device '
+                            'WHERE scope=? AND grant_key=? AND call_key=?',
+                            (scope, keys.grant_key, keys.call_key)).fetchone()
+                        if saved != device:
+                            raise Conflict('accepted native call changed compute device')
             if api_request_id:
                 # An API counter can survive retry/recovery. This is only a
                 # candidate; successful intake binds the actual response tool IDs.
@@ -327,7 +341,7 @@ class IdentityStore:
             self.db.execute('ROLLBACK')
             raise
 
-    def dependency_wait(self, scope, turn_id, api_request_id, tool_call_id):
+    def dependency_wait(self, scope, turn_id, api_request_id, tool_call_id, *, device=None):
         """Explicit external wait, fenced to its originating API/tool call.
 
         Never selects the current/latest call in the turn. Delayed/replayed
@@ -340,10 +354,15 @@ class IdentityStore:
             [turn_id,api_request_id,tool_call_id]).encode()).hexdigest()
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            rows = self.db.execute('SELECT grant_key,call_key FROM native_tool_call '
-                'WHERE scope=? AND turn_id=? AND api_request_id=? AND tool_call_id=?',
+            rows = self.db.execute(
+                'SELECT t.grant_key,t.call_key,d.device FROM native_tool_call t '
+                'LEFT JOIN accepted_call_device d USING(scope,grant_key,call_key) '
+                'WHERE t.scope=? AND t.turn_id=? AND t.api_request_id=? AND t.tool_call_id=?',
                 (scope,turn_id,api_request_id,tool_call_id)).fetchall()
-            self._queue_yields(scope,boundary,rows)
+            # An image on another physical device can run while the parent keeps its worker.
+            # Older receipts lack a device and retain their original yield behavior.
+            self._queue_yields(scope,boundary,[(grant, call) for grant, call, parent_device in rows
+                                               if not device or not parent_device or device == parent_device])
             self.db.execute('COMMIT')
             return len(rows)
         except BaseException:
