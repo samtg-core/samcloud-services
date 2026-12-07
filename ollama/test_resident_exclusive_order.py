@@ -297,6 +297,58 @@ class ResidentRelease(unittest.IsolatedAsyncioTestCase):
         self.models[BF16].in_flight = 0
         self.assertTrue(self.refresh())       # the turn ended: release now, no timer
 
+    async def test_external_head_rechecks_earlier_resident_work_before_and_after_drain(self):
+        from datetime import datetime, timezone
+
+        external = lease('whole-device', service=None, owner='user:2', exclusive=True, status='queued')
+        self.rows.append(external)
+        self.rows[1]['status'] = 'cancelled'
+        def current():
+            return view([dict(r) for r in self.rows],
+                        [dict(queued('whole-device', 1, service=None, owner='user:2', exclusive=True),
+                              queued_at=stamp)])
+        self.client.get_resource = lambda _: current()
+        grant, execution = self.call('producer', BF16, 'existing-turn')
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.assertIsNone(self.handoff._foreign(current()))
+        self.assertEqual(self.journal.dispatch_next('gpu')['execution']['id'], execution['id'])
+        self.journal.finish(execution['id'], {'answer': 'done'})
+        self.journal.request_yield(grant['id'], 'producer')
+        self.assertEqual(self.handoff._foreign(current())['id'], 'whole-device')
+
+        # Replace the head during drain with a later external arrival. The
+        # local work queued in between is now earlier than the new head.
+        def replace_waiter():
+            nonlocal stamp
+            self.call('creative', BF16, 'arrived-before-replacement')
+            stamp = datetime.now(timezone.utc).isoformat()
+            external['id'] = 'replacement'
+            self.client.get_resource = lambda _: view([dict(r) for r in self.rows], [
+                dict(queued('replacement', 1, service=None, owner='user:2', exclusive=True), queued_at=stamp)])
+        self.during_quiesce = replace_waiter
+        await self.handoff.begin()
+        self.manager.unload.assert_not_called()
+        self.client.release_lease.assert_not_called()
+        self.assertEqual(self.handoff.snapshot()['phase'], 'idle')
+
+    async def test_external_holder_releases_once_at_boundary_and_keeps_new_call_queued(self):
+        self.rows.append(lease('external', service=None, owner='user:2', exclusive=True, status='queued'))
+        outside = dict(queued('external', 1, service=None, owner='user:2', exclusive=True),
+                       queued_at='2026-12-01T00:00:00Z')
+        snapshot = view(self.rows, [outside, queued('lease_lane', 2)])
+        self.client.get_resource = lambda _: snapshot
+        self.source.registry_views = {'gpu': snapshot}
+        self.source.publish_registry_head('gpu')
+        self.call('crew', LANE, 'later-queued-lane-demand')
+        _, fresh = self.call('eval', BF16, 'late-turn')
+        self.assertIsNone(self.journal.dispatch_next('gpu'))
+        self.assertEqual(self.handoff._foreign(snapshot)['id'], 'external')
+        result = await self.handoff.begin()
+        self.assertEqual(result['phase'], 'idle')
+        self.manager.unload.assert_called_once_with(BF16, require_confirmed=True)
+        self.client.release_lease.assert_called_once_with('lease_bf16')
+        self.assertEqual(self.journal.execution(fresh['id'], 'eval')['state'], 'queued')
+
     async def test_an_older_bf16_call_keeps_bf16(self):
         _, early = self.call('eval', BF16, 'case-39')  # placed before the lane head
         self.call('lane', LANE, 'lane-1')

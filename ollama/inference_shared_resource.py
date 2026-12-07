@@ -103,8 +103,25 @@ class ResourceHandoff:
         for row in view['leases']:
             if not isinstance(row, dict) or row.get('resource_id') != self.resource:
                 raise Conflict('shared lease observation unknown')
-        return next((row for row in view['leases'] if row.get('status') == 'queued' and
-                     row.get('service_id') != self.initial.service), None)
+        waiting = [r for r in view['leases'] if r.get('status') == 'queued']
+        queue = view.get('queue', [])
+        if not isinstance(queue, list):
+            raise Conflict('shared queue observation unknown')
+        first = next((r for r in queue if isinstance(r, dict) and r.get('position') == 1), None)
+        if first is None:
+            # Older snapshots only listed waiting leases. A sole waiter is
+            # unambiguous even without a position or a comparable arrival.
+            return waiting[0] if len(waiting) == 1 and waiting[0].get('service_id') != self.initial.service else None
+        if first.get('service_id') == self.initial.service:
+            return None
+        candidate = next((r for r in waiting if r.get('id') == first.get('lease_id')
+                          and r.get('agent_id') == first.get('agent_id')
+                          and r.get('service_id') == first.get('service_id')), None)
+        if candidate is not None and first.get('queued_at'):
+            source = getattr(self.runtime, 'capacity_source', None)
+            if source is None or not source.external_head_release(self.resource, view):
+                return None
+        return candidate
 
     def _allocation(self, rows, model, lease_id):
         matches = [row for row in rows if isinstance(row, dict) and row.get('id') == lease_id]

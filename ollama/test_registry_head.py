@@ -7,6 +7,7 @@ before that, rolled it over at 04:15, and later lane-B turns (journal order
 device never freed. head_wait_seconds is off there since aae2a3d: its timer
 refused a reservation the registry had already granted and deadlocked.
 """
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -163,6 +164,64 @@ class RegistryHeadOrder(unittest.TestCase):
     def call(self, owner, model, key, scope=None):
         grant = self.a.submit(owner, scope or f'{owner}/{model}', 'gpu', model)
         return grant, self.a.enqueue(grant['id'], owner, key, {'operation': 'chat'})
+
+    def test_external_head_preserves_incumbent_then_fences_reused_session(self):
+        grant, first = self.call('producer', B, 'turn1/api1')
+        self.assertEqual(self.dispatch()['execution']['id'], first['id'])
+        self.a.finish(first['id'], {'choices': [{'finish_reason': 'tool_calls'}]})
+        self.now += 1
+        waiter = dict(queued('a8', 1, owner='user:2', service=None),
+                      queued_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat())
+        snapshot = view([LANE_B], [waiter])
+        fake, _ = PublishRegistryHead().source(snapshot)
+        fake.runtime.queue.supervisor.journal = self.a
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.now += 1
+        _, follow = self.call('producer', B, 'turn1/api2')
+        self.assertEqual(self.dispatch()['execution']['id'], follow['id'])
+        self.a.finish(follow['id'], {'answer': 'done'})
+        self.a.yield_by_key('producer', grant['client_key'], 'turn1/api2', terminal_turn=True)
+        same, fresh = self.call('producer', B, 'turn2/api1')
+        self.assertEqual(grant['id'], same['id'])
+        self.assertIsNone(self.dispatch())
+        self.assertFalse(self.a.turn_held('gpu'))
+        snapshot['queue'].clear()
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.assertEqual(self.dispatch()['execution']['id'], fresh['id'])
+
+    def test_external_waiter_allows_earlier_work_and_compatible_capacity(self):
+        _, early = self.call('producer', B, 'early')
+        self.now += 1
+        waiter = dict(queued('external', 1, owner='user:2', service=None, exclusive=False, mb=32000),
+                      queued_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat())
+        snapshot = view([LANE_B], [waiter], available=16000)
+        fake, _ = PublishRegistryHead().source(snapshot)
+        fake.runtime.queue.supervisor.journal = self.a
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.assertEqual(self.a.foreign_head_arrivals['gpu'], self.now)
+        self.assertEqual(self.dispatch()['execution']['id'], early['id'])
+        snapshot['available_memory_mb'] = 32000
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.assertNotIn('gpu', self.a.foreign_head_arrivals)
+
+    def test_unsized_shared_job_waiting_on_our_exclusive(self):
+        owned = lease('lease_b', exclusive=True)
+        waiter = dict(queued('external', 1, owner='user:2', service=None, exclusive=False),
+                      queued_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat())
+        fake, _ = PublishRegistryHead().source(view([owned], [waiter]))
+        fake.runtime.queue.supervisor.journal = self.a
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.assertEqual(self.a.foreign_head_arrivals['gpu'], self.now)
+
+    def test_idle_session_with_late_call_does_not_hide_an_earlier_ready_turn(self):
+        old = self.a.submit('producer', 'session', 'gpu', B)
+        _, early = self.call('creative', B, 'already-waiting')
+        self.now += 1
+        self.a.set_registry_head('gpu', None, foreign_at=self.now)
+        self.now += 1
+        late = self.a.enqueue(old['id'], 'producer', 'new-turn', {'operation': 'chat'})
+        self.assertEqual(self.dispatch()['execution']['id'], early['id'])
+        self.assertEqual(self.a.execution(late['id'], 'producer')['state'], 'queued')
 
     def test_without_a_registry_head_lane_b_keeps_passing(self):
         _, e1 = self.call('eval', E1, 'e1')

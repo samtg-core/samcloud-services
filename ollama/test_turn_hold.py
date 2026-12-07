@@ -309,6 +309,18 @@ class TurnHold(unittest.IsolatedAsyncioTestCase):
         other = self.journal.submit('assistant', 'other', 'gpu', INKLING)
         self.journal.enqueue(other['id'], 'assistant', 'x', {'operation': 'chat'})
         image = self.unity()  # the turn's own job, queued on the device
+        original_view = self.view
+        from datetime import datetime, timezone
+        arrival = datetime.now(timezone.utc).isoformat()
+        def ranked_view(resource):
+            view = original_view(resource)
+            if image['status'] == 'queued':
+                # The plane charges sized leases here; an unsized exclusive
+                # prevents grants by exclusivity but consumes no sized bytes.
+                view['available_memory_mb'] = self.capacity_mb
+                view['queue'] = [dict(image, position=1, lease_id=image['id'], queued_at=arrival)]
+            return view
+        self.client.get_resource = ranked_view
         await self.source.refresh(self.physical)
         self.assertIsNone(self.runtime.shared_resource.task)  # a tool round still holds
         self.journal.yield_by_key('hermes', 'turn', 'one')  # its lifecycle dependency_wait

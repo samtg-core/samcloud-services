@@ -157,6 +157,7 @@ class Arbiter:
         # resource -> model the capacity source reports first in the registry
         # queue and held back only by this service's native workers.
         self.registry_heads = {}
+        self.foreign_head_arrivals = {}
         path = Path(path)
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -374,15 +375,19 @@ class Arbiter:
         # Called inside a write transaction, including across journal connections.
         return self.db.execute('SELECT COALESCE(MAX(queue_order),0)+1 FROM grants').fetchone()[0]
 
-    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=()):
+    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=(), *, external_arrival=None):
         rows = self.db.execute("""SELECT g.* FROM grants g
             WHERE g.resource=? AND g.state='queued' AND g.id!=? AND EXISTS
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
+        if external_arrival is None:
+            external_arrival = self.foreign_head_arrivals.get(resource)
         place = self._parked_place(resource, excluding)
         for row in rows:
             if place is not None and row['queue_order'] > place:
                 break
+            if self._passes_external_head(external_arrival, row):
+                continue
             workers = (row['model'],)
             if row['offering'] and not row['worker_assigned'] and self.stint_policy:
                 workers = dict(self.stint_policy.worker_groups).get(row['offering'], workers)
@@ -393,7 +398,7 @@ class Arbiter:
                     return dict(row, model=worker)
         return None
 
-    def set_registry_head(self, resource, model):
+    def set_registry_head(self, resource, model, *, foreign_at=None):
         """Capacity source: our model is first in the registry queue (or None).
 
         The registry grants strictly first come, first served. While our own
@@ -407,6 +412,10 @@ class Arbiter:
         Obelisk after aae2a3d).
         """
         required(resource)
+        if foreign_at is None:
+            self.foreign_head_arrivals.pop(resource, None)
+        else:
+            self.foreign_head_arrivals[resource] = foreign_at
         if model is None:
             self.registry_heads.pop(resource, None)
         else:
@@ -487,6 +496,22 @@ class Arbiter:
         return (aged is not None and candidate is not None and candidate['id'] != aged['id']
                 and candidate['model'] != aged['model']
                 and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
+
+    def earlier_resident_work(self, resource, models, external_arrival):
+        """Can a waiting turn use an existing worker before this outside job?"""
+        occupied = {r[0] for r in self.db.execute(
+            "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')", (resource,))}
+        return self._ready_grant(resource, permitted_model=lambda _, model: model in models,
+                                 skip_models=occupied, external_arrival=external_arrival) is not None
+
+    def _passes_external_head(self, arrival, candidate):
+        if arrival is None or self._has_return_credit(candidate['id']):
+            return False
+        # A grant can belong to one conversation for days. Its creation
+        # predates most external jobs even when its next turn is brand new.
+        first = self.db.execute("SELECT MIN(created) FROM executions WHERE grant_id=? AND state='queued'",
+                                (candidate['id'],)).fetchone()[0]
+        return first is not None and first > arrival
 
     def _passes_registry_head(self, resource, candidate):
         """Whether starting `candidate` would start a turn placed after the registry head.
