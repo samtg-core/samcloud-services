@@ -62,8 +62,9 @@ def public_grant(row):
     result = dict(row)
     offering = result.pop('offering', None)
     result.pop('worker_assigned', None)
+    requested = result.pop('requested_model', None)
     if offering:
-        result['model'] = offering
+        result['model'] = requested or offering
     return result
 
 
@@ -119,16 +120,23 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         identity = owner(request)
         resource, model = invoke(resolve_model, body.model)
         binding = getattr(request.state, 'inference_binding', None)
-        if binding is not None:
-            permitted = model in binding['models']
-        else:
-            permitted = model not in binding_required or permits_direct_model(
-                request, os.environ.get('SC_INFERENCE_BINDINGS_DIRECTORY'), model)
-        if not permitted:
+        def permitted(name):
+            if binding is not None:
+                return name in binding['models']
+            return name not in binding_required or permits_direct_model(
+                request, os.environ.get('SC_INFERENCE_BINDINGS_DIRECTORY'), name)
+
+        if not permitted(model):
             raise HTTPException(403, 'Model outside inference binding')
+        policy = supervisor.journal.stint_policy
+        member_offering = next((name for name, members in policy.worker_groups
+                                if model in members[1:] and permitted(name)), None) if policy else None
         attribution = {k: binding[k] for k in ('issuer', 'subject_id', 'binding')} if binding else None
         grant = invoke(lambda: supervisor.journal.submit(identity, body.key, resource, model,
-                                                         body.lifetime, runtime_binding=attribution))
+                                                         body.lifetime, runtime_binding=attribution,
+                                                         member_offering=member_offering))
+        if grant.get('requested_model') and not permitted(grant['offering']):
+            raise HTTPException(403, 'Model outside inference binding')
         grant = public_grant(grant)
         return {**grant, 'runtime_binding': binding} if binding else grant
 
@@ -166,7 +174,12 @@ def build_router(supervisor, resolve_model, validate_call, *, binding_required=(
         for key in body.yield_grant_keys:
             checked_owner(request, client_key=key)
         grant = invoke(supervisor.journal.get, grant_id, identity)
-        canonical = invoke(validate_call, grant.get('offering') or grant['model'], body.request)
+        request_body = body.request
+        if grant.get('requested_model'):
+            if request_body.get('model') != grant['requested_model']:
+                raise HTTPException(422, 'Request model differs from grant')
+            request_body = dict(request_body, model=grant['offering'])
+        canonical = invoke(validate_call, grant.get('offering') or grant['model'], request_body)
         call = invoke(lambda: supervisor.journal.enqueue(grant_id, identity, body.key, canonical,
                                                         yield_grant_keys=body.yield_grant_keys))
         supervisor.pump(grant['resource'])

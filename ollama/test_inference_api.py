@@ -30,7 +30,7 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.s = Supervisor(Path(self.temp.name) / 'queue.sqlite', execute, lambda _: True)
 
         def resolve(model):
-            if model != 'qwen':
+            if model not in ('qwen', 'qwen-b'):
                 raise ValueError('unknown model')
             return 'slice-gpu-0', model
 
@@ -77,6 +77,35 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         }, headers={'Authorization': f'Bearer {owner}-test'})
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()
+
+    async def test_legacy_member_submissions_preserve_old_keys_and_check_both_permissions(self):
+        from .inference_arbiter import StintPolicy
+        journal = self.s.journal
+        journal.stint_policy = StintPolicy(capacity_parallel=True, worker_groups={'qwen': ['qwen', 'qwen-b']})
+        url = '/v1/inference/grants'
+
+        async def submit(key, model='qwen-b'):
+            return await self.client.post(url, json={'key': key, 'model': model})
+
+        # B-only permission preserves a named worker for existing restricted clients.
+        self.binding_required.add('qwen')
+        direct = (await submit('old')).json()
+        self.assertIsNone(journal.get(direct['id'], 'creative')['offering'])
+        self.binding_required.clear()
+        self.assertEqual((await submit('old')).json()['id'], direct['id'])
+        self.assertIsNone(journal.get(direct['id'], 'creative')['offering'])
+        fresh = (await submit('fresh')).json()
+        row = journal.get(fresh['id'], 'creative')
+        self.assertEqual((fresh['model'], row['offering'], row['worker_assigned']), ('qwen-b', 'qwen', 0))
+        self.assertEqual((await submit('fresh')).json()['id'], fresh['id'])
+        self.assertEqual((await submit('fresh', 'qwen')).status_code, 409)
+        call_url = url + '/' + fresh['id'] + '/executions'
+        request = {'key': 'request', 'request': {'model': 'qwen', 'messages': [{'role': 'user', 'content': 'hello'}]}}
+        self.assertEqual((await self.client.post(call_url, json=request)).status_code, 422)
+        request['request']['model'] = 'qwen-b'
+        self.assertEqual((await self.client.post(call_url, json=request)).status_code, 202)
+        self.binding_required.add('qwen-b')
+        self.assertEqual((await submit('denied')).status_code, 403)
 
     async def test_capability_reports_actual_policy_and_requires_verified_owner(self):
         from .inference_arbiter import StintPolicy

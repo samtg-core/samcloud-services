@@ -277,7 +277,7 @@ class Arbiter:
                 self.db.execute("ALTER TABLE grants ADD COLUMN lifetime TEXT NOT NULL "
                     "DEFAULT 'work_session' CHECK(lifetime IN ('work_session','execution'))")
             for name, declaration in (
-                ('offering', 'TEXT'), ('worker_assigned', 'INTEGER NOT NULL DEFAULT 1'),
+                ('requested_model', 'TEXT'), ('offering', 'TEXT'), ('worker_assigned', 'INTEGER NOT NULL DEFAULT 1'),
                 ('queue_order', 'INTEGER'), ('stint_started', 'REAL'),
                 ('idle_since', 'REAL'), ('yield_requested', 'INTEGER NOT NULL DEFAULT 0'),
                 ('handoff_reason', 'TEXT'),
@@ -792,7 +792,7 @@ class Arbiter:
             if stamp is not None and interval is not None]
         return min(bounds) if bounds else None
 
-    def submit(self, owner, client_key, resource, model, lifetime='work_session', *, runtime_binding=None):
+    def submit(self, owner, client_key, resource, model, lifetime='work_session', *, runtime_binding=None, member_offering=None):
         """Retrying the same key finds the same grant; changing its ask conflicts."""
         for value in (owner, client_key, resource, model):
             required(value)
@@ -802,7 +802,7 @@ class Arbiter:
             old = self.db.execute("SELECT * FROM grants WHERE owner=? AND client_key=?",
                                   (owner, client_key)).fetchone()
             if old:
-                if (old['resource'], old['offering'] or old['model'], old['lifetime']) != (resource, model, lifetime):
+                if (old['resource'], old['requested_model'] or old['offering'] or old['model'], old['lifetime']) != (resource, model, lifetime):
                     raise Conflict("idempotency key already names another request")
                 attribution = self.db.execute(
                     'SELECT issuer, subject_id, binding FROM inference_grant_bindings WHERE grant_id=?',
@@ -812,12 +812,16 @@ class Arbiter:
                 return dict(old)
             now = time.time()
             grant_id = uuid.uuid4().hex
-            pooled = self.stint_policy and model in dict(self.stint_policy.worker_groups)
+            groups = dict(self.stint_policy.worker_groups) if self.stint_policy else {}
+            if member_offering is not None and model not in groups.get(member_offering, ())[1:]:
+                raise ValueError('Requested model is not a member of the offering')
+            route = member_offering or model
+            pooled = route in groups
             self.db.execute("""INSERT INTO grants
-                (id,owner,client_key,resource,model,state,created,updated,lifetime,queue_order,offering,worker_assigned)
-                VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?)""",
-                (grant_id, owner, client_key, resource, model, now, now, lifetime, self._next_order(),
-                 model if pooled else None, int(not pooled)))
+                (id,owner,client_key,resource,model,state,created,updated,lifetime,queue_order,offering,worker_assigned,requested_model)
+                VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                (grant_id, owner, client_key, resource, route, now, now, lifetime, self._next_order(),
+                 route if pooled else None, int(not pooled), model if member_offering else None))
             if runtime_binding is not None:
                 self.db.execute('INSERT INTO inference_grant_bindings VALUES (?, ?, ?, ?)',
                                 (grant_id, runtime_binding['issuer'], runtime_binding['subject_id'],
@@ -832,7 +836,7 @@ class Arbiter:
             raise ValueError('Expected exactly one grant selector')
         field, value = supplied[0]
         join = 'JOIN executions e ON e.grant_id=g.id' if execution_id is not None else ''
-        row = self.db.execute(f"""SELECT COALESCE(g.offering,g.model) AS model, b.issuer, b.subject_id, b.binding FROM grants g
+        row = self.db.execute(f"""SELECT COALESCE(g.offering,g.model) AS model, g.requested_model, b.issuer, b.subject_id, b.binding FROM grants g
             {join} LEFT JOIN inference_grant_bindings b ON b.grant_id=g.id
             WHERE g.owner=? AND {field}=?""", (owner, value)).fetchone()
         if row is None and client_key is not None:
@@ -840,7 +844,7 @@ class Arbiter:
         if row is None or any(row[k] != (policy[k] if policy else None)
                               for k in ('issuer', 'subject_id', 'binding')):
             raise NotFound()
-        if policy and row['model'] not in policy['models']:
+        if policy and any(m not in policy['models'] for m in (row['model'], row['requested_model']) if m):
             raise NotFound()
 
     def get(self, grant_id, owner):
