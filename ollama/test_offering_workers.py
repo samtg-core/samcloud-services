@@ -26,6 +26,29 @@ class OfferingWorkers(unittest.TestCase):
             StintPolicy(capacity_parallel=True,
                         worker_groups={'first': ['first', 'shared'], 'second': ['second', 'shared']})
 
+    def test_two_resumed_member_clients_share_the_offering_and_keep_their_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'queue.sqlite'
+            policy = StintPolicy(capacity_parallel=True, worker_groups={'main': ['main', 'replica']})
+            journal = Arbiter(path, stint_policy=policy)
+            ids = []
+            allowed = dict(permitted_model=lambda *_: True, permitted_pair=lambda *_: True)
+            for owner, expected in [('producer', 'main'), ('creative', 'replica')]:
+                grant = journal.submit(owner, 'turn', 'gpu', 'replica', member_offering='main')
+                ids.append(grant['id'])
+                call = journal.enqueue(grant['id'], owner, 'first', {'operation': 'chat'})
+                running = journal.dispatch_next('gpu', **allowed)
+                self.assertEqual(running['grant']['model'], expected)
+                journal.finish(call['id'], {'choices': [{'finish_reason': 'tool_calls'}]})
+            journal.close()
+            journal = Arbiter(path, stint_policy=policy)
+            self.addCleanup(journal.close)
+            for owner, gid, expected in zip(('producer', 'creative'), ids, ('main', 'replica')):
+                grant = journal.submit(owner, 'turn', 'gpu', 'replica', member_offering='main')
+                self.assertEqual((grant['id'], grant['model'], grant['requested_model']), (gid, expected, 'replica'))
+                journal.enqueue(gid, owner, 'after-tool', {'operation': 'chat'})
+                self.assertEqual(journal.dispatch_next('gpu', **allowed)['grant']['model'], expected)
+
     def test_earliest_turn_uses_third_worker_when_second_cannot_fit(self):
         with tempfile.TemporaryDirectory() as directory:
             policy = StintPolicy(capacity_parallel=True,
