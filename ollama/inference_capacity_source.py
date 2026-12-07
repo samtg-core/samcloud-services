@@ -439,12 +439,19 @@ class ManagerCapacitySource:
         worker = incumbent.worker
         reason = self.last_model.get((resource, first), {}).get('reason')
         if reason == 'cold_fit':
-            # Both workers can cool while their tool turns retain ownership.
-            # Bootstrap one load. Once physically active it uses the ordinary pair path.
-            return (lease != next_lease and worker.binding.port != candidate.worker.binding.port
-                    and self._reserved_cold_native(resource, first, incumbent, running)
-                    and self._reserved_cold_native(resource, second, candidate, staged)
-                    and not self.runtime.queue.supervisor.journal.has_active_model(resource, first))
+            # A cold peer holds a reservation across tools. Its partner may
+            # still need to load, or may already be serving the same turn.
+            if (lease == next_lease or worker.binding.port == candidate.worker.binding.port
+                    or not self._reserved_cold_native(resource, first, incumbent, running)
+                    or self.runtime.queue.supervisor.journal.has_active_model(resource, first)):
+                return False
+            if self.last_model.get((resource, second), {}).get('reason') == 'native_worker_resident':
+                resident = candidate.resident
+                return (next_expiry > time.time() and next_execution is None and not candidate.active
+                        and resident is not None and resident.lease == next_lease
+                        and resident.binding is candidate.worker.binding
+                        and resident.execution == candidate.worker.execution and candidate.resident_ready())
+            return self._reserved_cold_native(resource, second, candidate, staged)
         if reason == 'native_worker_active':
             owns = (execution is not None and incumbent.active.get(execution) == (lease, worker.binding)
                     and worker.execution == execution)

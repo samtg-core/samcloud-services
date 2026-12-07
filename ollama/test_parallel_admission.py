@@ -526,6 +526,20 @@ class PairCapacityEvidence(unittest.TestCase):
         b.reservations.snapshot.return_value['lease_id'] = 'replacement'
         self.assertFalse(allowed())
         b.reservations.snapshot.return_value['lease_id'] = 'lease-b'
+        # After bootstrapping B, its next tool call can arrive while A is still cold.
+        source.last_model['gpu', 'b'] = {'reason': 'native_worker_resident'}
+        b.worker.execution = 'resident-call'
+        b.worker.process = SimpleNamespace(returncode=None)
+        b.resident = SimpleNamespace(lease='lease-b', binding=b.worker.binding,
+                                     execution=b.worker.execution)
+        b.resident_ready = lambda: True
+        self.assertTrue(allowed())
+        b.resident.lease = 'replaced'
+        self.assertFalse(allowed())
+        b.resident.lease = 'lease-b'
+        b.resident_ready = lambda: False
+        self.assertFalse(allowed())
+        b.resident_ready = lambda: True
         source.observed_cold_reservations.clear()
         self.assertFalse(allowed())
 
