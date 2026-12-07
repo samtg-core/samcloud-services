@@ -115,6 +115,8 @@ def registry_head(registry, *, service, owner, reservations, releasable_leases, 
     if any(row.get('exclusive') for row in foreign):
         return None  # a foreign exclusive holds the whole pool, whatever available says
     need, available = head.get('memory_mb'), registry.get('available_memory_mb')
+    if isinstance(candidate, ExternalHead) and 'memory_mb' in head and need is None:
+        need = 0  # an unsized shared request can still wait behind an exclusive
     if type(need) is not int or type(available) is not int:
         return None
     if isinstance(candidate, ExternalHead) and available >= need and not any(row.get('exclusive') for row in own):

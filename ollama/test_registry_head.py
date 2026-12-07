@@ -204,6 +204,15 @@ class RegistryHeadOrder(unittest.TestCase):
         ManagerCapacitySource.publish_registry_head(fake, 'gpu')
         self.assertNotIn('gpu', self.a.foreign_head_arrivals)
 
+    def test_unsized_shared_job_waiting_on_our_exclusive(self):
+        owned = lease('lease_b', exclusive=True)
+        waiter = dict(queued('external', 1, owner='user:2', service=None, exclusive=False),
+                      queued_at=datetime.fromtimestamp(self.now, timezone.utc).isoformat())
+        fake, _ = PublishRegistryHead().source(view([owned], [waiter]))
+        fake.runtime.queue.supervisor.journal = self.a
+        ManagerCapacitySource.publish_registry_head(fake, 'gpu')
+        self.assertEqual(self.a.foreign_head_arrivals['gpu'], self.now)
+
     def test_idle_session_with_late_call_does_not_hide_an_earlier_ready_turn(self):
         old = self.a.submit('producer', 'session', 'gpu', B)
         _, early = self.call('creative', B, 'already-waiting')

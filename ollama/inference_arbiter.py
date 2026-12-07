@@ -499,8 +499,10 @@ class Arbiter:
 
     def earlier_resident_work(self, resource, models, external_arrival):
         """Can a waiting turn use an existing worker before this outside job?"""
+        occupied = {r[0] for r in self.db.execute(
+            "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')", (resource,))}
         return self._ready_grant(resource, permitted_model=lambda _, model: model in models,
-                                 external_arrival=external_arrival) is not None
+                                 skip_models=occupied, external_arrival=external_arrival) is not None
 
     def _passes_external_head(self, arrival, candidate):
         if arrival is None or self._has_return_credit(candidate['id']):
