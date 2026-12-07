@@ -89,6 +89,37 @@ class OfferingWorkers(unittest.TestCase):
             start('later', 'later')
             self.assertIsNone(dispatch())
 
+    def test_pooled_compaction_follows_explicit_replica_parent_across_reopen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'queue.sqlite'
+            policy = StintPolicy(capacity_parallel=True, worker_groups={'main': ['main', 'replica']})
+            journal = Arbiter(path, stint_policy=policy)
+            allowed = dict(permitted_model=lambda *_: True, permitted_pair=lambda *_: True)
+            peer = journal.submit('first', 'peer', 'gpu', 'main')
+            peer_call = journal.enqueue(peer['id'], 'first', 'peer', {'operation': 'chat'})
+            journal.dispatch_next('gpu', **allowed)
+            parent = journal.submit('producer', 'parent', 'gpu', 'replica')
+            first = journal.enqueue(parent['id'], 'producer', 'first', {'operation': 'chat'})
+            journal.dispatch_next('gpu', **allowed)
+            journal.finish(first['id'], {'choices': [{'finish_reason': 'tool_calls'}]})
+            child = journal.submit('producer', 'compact', 'gpu', 'main', lifetime='execution')
+            call = journal.enqueue(child['id'], 'producer', 'compact', {'operation': 'chat'},
+                                   yield_grant_keys=('parent',))
+            self.assertEqual(journal.get(child['id'], 'producer')['model'], 'replica')
+            # A queued dependency persisted by the previous service has no worker assignment.
+            self.assertIsNone(journal.dispatch_next('gpu', permitted_pair=lambda *_: False))
+            journal.db.execute("UPDATE grants SET model='main',worker_assigned=0 WHERE id=?", (child['id'],))
+            journal.close()
+            journal = Arbiter(path, stint_policy=policy)
+            self.addCleanup(journal.close)
+            self.assertIsNone(journal.dispatch_next('gpu', permitted_pair=lambda *_: False))
+            item = journal.dispatch_next('gpu', **allowed)
+            self.assertEqual((item['execution']['id'], item['grant']['model']), (call['id'], 'replica'))
+            journal.finish(call['id'], {'answer': 'summary'})
+            resumed = journal.enqueue(parent['id'], 'producer', 'next', {'operation': 'chat'})
+            self.assertEqual(journal.dispatch_next('gpu', **allowed)['execution']['id'], resumed['id'])
+            self.assertEqual(journal.execution(peer_call['id'], 'first')['state'], 'running')
+
     def test_queued_request_survives_disabling_pool_before_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'queue.sqlite'
