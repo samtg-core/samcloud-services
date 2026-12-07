@@ -311,6 +311,20 @@ class Arbiter:
                 self.db.execute("ALTER TABLE executions ADD COLUMN yield_grant_keys TEXT NOT NULL DEFAULT '[]'")
             if 'wait_reason' not in execution_columns:
                 self.db.execute('ALTER TABLE executions ADD COLUMN wait_reason TEXT')
+            if stint_policy and stint_policy.worker_groups:
+                # Older journals could leave a pooled child unassigned when its
+                # admitted parent requested a physical replica by name.
+                dependencies = self.db.execute("""
+                    SELECT g.id,g.offering,p.model AS worker FROM dependency_continuations h
+                    JOIN executions e ON h.execution_id=e.id JOIN grants g ON g.id=e.grant_id
+                    JOIN grants p ON p.id=h.parent_grant_id
+                    WHERE h.phase IN ('pending','active') AND e.state='queued'
+                      AND g.state='queued' AND g.worker_assigned=0 AND g.lifetime='execution'
+                      AND p.owner=g.owner AND p.resource=g.resource AND p.worker_assigned=1
+                      AND (p.state='granted' OR (p.state='queued' AND p.handoff_reason='dependency_wait'))
+                """).fetchall()
+                for row in dependencies:
+                    self._inherit_worker(row['id'], row['offering'], row['worker'])
         from .inference_telemetry import install, notify
         install(self.db)
         self._telemetry_seq = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM metadata_events').fetchone()[0]
@@ -692,6 +706,12 @@ class Arbiter:
                         (link['execution_id'],))
         return self.db.execute('SELECT * FROM grants WHERE id=?', (child['id'],)).fetchone()
 
+    def _inherit_worker(self, child_id, offering, parent_worker):
+        groups = dict(self.stint_policy.worker_groups) if self.stint_policy else {}
+        if parent_worker in groups.get(offering, ()):
+            self.db.execute('UPDATE grants SET model=?,worker_assigned=1 WHERE id=?',
+                            (parent_worker, child_id))
+
     def _return_dependency(self, execution_id, now):
         """Hand an ended execution's position back before the next client POST."""
         link = self.db.execute(
@@ -983,10 +1003,8 @@ class Arbiter:
                                 "WHERE parent_grant_id=? AND phase!='closed'", (parent['id'],)).fetchone() is None:
                             # Preserve the parent's physical worker for a same-offering tool.
                             # Record it before the capacity source stages the child's demand.
-                            if (not grant['worker_assigned'] and grant['offering']
-                                    and grant['offering'] == (parent['offering'] or parent['model'])):
-                                self.db.execute('UPDATE grants SET model=?,worker_assigned=1 WHERE id=?',
-                                                (parent['model'], grant_id))
+                            if not grant['worker_assigned'] and parent['worker_assigned']:
+                                self._inherit_worker(grant_id, grant['offering'], parent['model'])
                             self.db.execute('INSERT INTO dependency_continuations VALUES(?,?,?,?)',
                                 (execution_id, parent['id'], parent['queue_order'], 'pending'))
                     self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (parent['id'],))
