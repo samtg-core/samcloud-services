@@ -375,16 +375,18 @@ class Arbiter:
         # Called inside a write transaction, including across journal connections.
         return self.db.execute('SELECT COALESCE(MAX(queue_order),0)+1 FROM grants').fetchone()[0]
 
-    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=()):
+    def _ready_grant(self, resource, excluding='', permitted_model=None, skip_models=(), *, external_arrival=None):
         rows = self.db.execute("""SELECT g.* FROM grants g
             WHERE g.resource=? AND g.state='queued' AND g.id!=? AND EXISTS
             (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
+        if external_arrival is None:
+            external_arrival = self.foreign_head_arrivals.get(resource)
         place = self._parked_place(resource, excluding)
         for row in rows:
             if place is not None and row['queue_order'] > place:
                 break
-            if self._passes_external_head(resource, row):
+            if self._passes_external_head(external_arrival, row):
                 continue
             workers = (row['model'],)
             if row['offering'] and not row['worker_assigned'] and self.stint_policy:
@@ -495,8 +497,12 @@ class Arbiter:
                 and candidate['model'] != aged['model']
                 and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
 
-    def _passes_external_head(self, resource, candidate):
-        arrival = self.foreign_head_arrivals.get(resource)
+    def earlier_resident_work(self, resource, models, external_arrival):
+        """Can a waiting turn use an existing worker before this outside job?"""
+        return self._ready_grant(resource, permitted_model=lambda _, model: model in models,
+                                 external_arrival=external_arrival) is not None
+
+    def _passes_external_head(self, arrival, candidate):
         if arrival is None or self._has_return_credit(candidate['id']):
             return False
         # A grant can belong to one conversation for days. Its creation

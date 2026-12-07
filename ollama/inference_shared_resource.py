@@ -103,6 +103,21 @@ class ResourceHandoff:
         for row in view['leases']:
             if not isinstance(row, dict) or row.get('resource_id') != self.resource:
                 raise Conflict('shared lease observation unknown')
+        if 'queue' in view:
+            # The inventory can contain many waiting leases; only the registry
+            # head can take these bytes. Re-read on both sides of quiescence.
+            queue = view['queue']
+            if not isinstance(queue, list):
+                raise Conflict('shared queue observation unknown')
+            first = next((r for r in queue if isinstance(r, dict) and r.get('position') == 1), None)
+            if first is None or first.get('service_id') == self.initial.service:
+                return None
+            source = getattr(self.runtime, 'capacity_source', None)
+            if source is None or not source.external_head_release(self.resource, view):
+                return None
+            return next((r for r in view['leases'] if r.get('id') == first.get('lease_id')
+                         and r.get('status') == 'queued' and r.get('agent_id') == first.get('agent_id')
+                         and r.get('service_id') == first.get('service_id')), None)
         return next((row for row in view['leases'] if row.get('status') == 'queued' and
                      row.get('service_id') != self.initial.service), None)
 

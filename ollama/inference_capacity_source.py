@@ -317,6 +317,17 @@ class ManagerCapacitySource:
                 log.info('Registry head resource=%s model=%s', resource, head)
             journal.set_registry_head(resource, head)
 
+    def external_head_release(self, resource, view):
+        """Use the same queue and fit proof before drain and before physical release."""
+        natives = dict(self.native_lifecycles(resource))
+        head, _ = observed_registry_head(self.runtime, natives.items(), resource, view, include_external=True)
+        if not isinstance(head, ExternalHead):
+            return False
+        residents = set(manager_residents(self.runtime, resource))
+        residents.update(model for model, lifecycle in natives.items() if lifecycle.resident or lifecycle.active)
+        journal = self.runtime.queue.supervisor.journal
+        return not journal.earlier_resident_work(resource, residents, head.queued_at)
+
     def resident_head_release(self, resource, registry):
         """The registry head that only our Ollama residency keeps out, when freeing it passes nobody.
 
