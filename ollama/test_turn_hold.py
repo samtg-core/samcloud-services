@@ -290,6 +290,28 @@ class TurnHold(unittest.IsolatedAsyncioTestCase):
         await self.runtime.shared_resource.task
         self.assertEqual(waiter['status'], 'active')
 
+    async def test_external_tool_wait_alone_cannot_expire_its_native_worker(self):
+        self.build(SPLASH, native=True)
+        self.journal.stint_policy = StintPolicy()
+        grant = self.journal.submit('creative', 'turn', 'gpu', SPLASH)
+        await self.call(grant, 'one', SPLASH, result={'choices': [{'finish_reason': 'tool_calls'}]})
+        lease = self.lease_of(SPLASH)
+        self.journal.yield_by_key('creative', 'turn', 'one')
+        self.lifecycle.resident.deadline = self.lifecycle.clock() - 1
+        await self.lifecycle.tick()
+        self.assertTrue(self.lifecycle.resident_ready())
+        self.journal.dispatch_next('gpu', permitted_model=lambda *_: False)
+        self.assertEqual(self.journal.get(grant['id'], 'creative')['state'], 'queued')
+        await self.lifecycle.tick()
+        self.assertTrue(self.lifecycle.resident_ready())
+        await self.call(grant, 'back', SPLASH)
+        self.assertEqual(self.lease_of(SPLASH), lease)
+        self.assertEqual(len(self.worker.starts()), 1)
+        self.journal.request_yield(grant['id'], 'creative')
+        self.lifecycle.resident.deadline = self.lifecycle.clock() - 1
+        await self.lifecycle.tick()
+        self.assertIsNone(self.lifecycle.resident)
+
     async def test_keep_alive_alone_does_not_hold_the_device_against_a_queued_service(self):
         self.build(QWEN)
         await self.resident_ollama(QWEN)
