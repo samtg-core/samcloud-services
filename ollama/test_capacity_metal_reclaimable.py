@@ -54,6 +54,34 @@ Tagged decompressions:                        270783.
 """
 IDLE_INUSE_MB = 17          # ioreg "In use system memory", same minute
 
+# Recorded from obelisk-services, 2026-12-08 02:11 UTC: one Splash engine
+# resident (--max-memory 60G), its 60 GiB wired; a second engine's 61,440 MiB
+# lease granted and held "until host memory frees" (ticket 1271).
+OBELISK_20261208 = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  1221525.
+Pages active:                                 513767.
+Pages inactive:                              2536457.
+Pages speculative:                             13615.
+Pages throttled:                                   0.
+Pages wired down:                            4042949.
+Pages purgeable:                                2347.
+"Translation faults":                    15813237715.
+Pages copy-on-write:                       214193618.
+Pages zero filled:                       16344006334.
+Pages reactivated:                           3269835.
+Pages purged:                                2764514.
+File-backed pages:                           2921342.
+Anonymous pages:                              142497.
+Pages stored in compressor:                    23329.
+Pages occupied by compressor:                   8452.
+Decompressions:                             47419067.
+Compressions:                               58579512.
+Pageins:                                   159249402.
+Pageouts:                                       2981.
+Swapins:                                     1164355.
+"""
+OBELISK_20261208_INUSE_MB = 60957   # ioreg "In use system memory" 63918407680 B
+
 # The same box without the two noun-last counters (older macOS output).
 NO_FILE_BACKED = "\n".join(l for l in OBELISK_20261108.splitlines()
                            if not l.startswith(("File-backed", "Anonymous")))
@@ -212,6 +240,26 @@ def main():
     r = reading(MMAP_RESIDENT, MMAP_INUSE_MB, pressure_level=1)
     check(r["memory_available_mb"] <= mb(12 * GIB),
           "a resident model's weights are still never counted at normal pressure")
+
+    print("(f) a wired Splash engine is not subtracted from the file cache twice (ticket 1271)")
+    free, fb, anon, wired = 1221525, 2921342, 142497, 4042949
+    old_f = mb(free + 2536457 + 13615)
+    paged = max(0, OBELISK_20261208_INUSE_MB - (mb(wired) - capacity._IDLE_WIRED_MB))
+    gain = int((mb(anon) - paged) * (1 - 1 / min(23329 / 8452, capacity.COMPRESSION_RATIO_CAP)))
+    want = mb(free + fb) - paged + gain
+    r = reading(OBELISK_20261208, OBELISK_20261208_INUSE_MB, pressure_level=1)
+    check(paged < 1024, f"in-use beyond wired, the most that can be file cache, is {paged} MiB")
+    check(r["memory_available_mb"] == want,
+          f"available = free + file-backed - {paged} + compressible = {want} ({r['memory_available_mb']})")
+    total = 131072 - mb(wired) - mb(anon) - mb(8452)
+    check(old_f < r["memory_available_mb"] <= total,
+          f"above the old {old_f}, never above total - wired - anonymous - compressor ({total})")
+    ok, usable = fits_at(61440, r["memory_available_mb"], 0.97, 2048)
+    check(ok, f"the second 61,440 MiB engine fits at 0.97 / 2048 (usable {usable})")
+    ok, usable = fits_at(61440, r["memory_available_mb"], 0.97, 4096)
+    check(not ok, f"at Obelisk's 0.97 / 4096 it is still refused, by {61440 - usable} MiB: the host is at the edge")
+    ok, _ = fits_at(61440, old_f, 0.97, 2048)
+    check(not ok, "the old reading refused it at any headroom")
 
     print("fallbacks")
     r = reading(NO_FILE_BACKED, IDLE_INUSE_MB)
