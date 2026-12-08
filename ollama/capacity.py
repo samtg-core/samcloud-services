@@ -571,6 +571,12 @@ CONTRACT_KEYS = (
 COMPRESSION_RATIO_CAP = 2.0
 
 
+# Wired memory with nothing loaded, the largest measured: Slice 3,121 MiB
+# (5 Dec 2026), Obelisk 2,986 MiB (8 Nov 2026). Wired memory above it is taken
+# to be accelerator buffers. Too high a value only subtracts more.
+_IDLE_WIRED_MB = 3121
+
+
 def _compressible_mb(pages: dict, mb, device_inuse: int) -> int:
     """MiB that macOS can free by compressing anonymous memory (task 1842).
 
@@ -620,9 +626,19 @@ def _collect_metal() -> dict:
     # maps them, and Apple silicon counts those in the accelerator's in-use
     # memory, so that is subtracted. The credit can only raise the old sum, and
     # needs both counters: without them the old sum stands.
+    #
+    # Only the in-use memory that wired cannot hold is subtracted (ticket
+    # 1271). A backend that allocates and wires its own buffers (Splash) keeps
+    # them out of the file-backed and anonymous counts, and subtracting them
+    # there took them off twice. On Obelisk on 8 Dec 2026 one Splash engine had
+    # 60,903 MiB in use and 63,116 MiB wired; free + file-backed was 64,829 and
+    # the credit came to 3,926, so a second engine waited on memory that was
+    # free. Wired memory up to _IDLE_WIRED_MB is the system's own.
     if "file-backed" in pages and device_inuse is not None:
-        reclaimable = mb(pages.get("free", 0) + pages["file-backed"]) - device_inuse
-        reclaimable += _compressible_mb(pages, mb, device_inuse)
+        wired_gpu = max(0, mb(pages.get("wired down", 0)) - _IDLE_WIRED_MB)
+        paged_inuse = max(0, device_inuse - wired_gpu)
+        reclaimable = mb(pages.get("free", 0) + pages["file-backed"]) - paged_inuse
+        reclaimable += _compressible_mb(pages, mb, paged_inuse)
         available = max(available, reclaimable)
     return {
         "memory_total_mb": _total_mb(),

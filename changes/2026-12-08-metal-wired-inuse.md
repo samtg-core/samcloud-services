@@ -1,0 +1,3 @@
+## 2026-12-08 — Count a wired engine's memory once on Metal
+
+- The Metal collector subtracted the accelerator's whole in-use memory from free + file-backed and from the compressible anonymous memory. A Splash engine wires its own buffers, so they appear in neither count and were taken off twice. On Obelisk on 8 Dec 2026, with one engine resident, the credit came to 3,926 MiB instead of about 64,000, and a second engine's granted lease waited "until host memory frees" (ticket 1271). Now only the in-use memory that wired memory cannot hold is subtracted. Wired memory up to the measured idle level is treated as the system's own. A model mapped through the file cache is still not counted as free.
