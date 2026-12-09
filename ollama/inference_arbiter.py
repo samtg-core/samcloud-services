@@ -1449,6 +1449,9 @@ class Arbiter:
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
         slotted = self._slotted
+        # Task 1931: with engine slots, a head that cannot start keeps first
+        # claim on new memory but does not block a call that needs none.
+        passing = continuation is None and slotted and policy.capacity_parallel
         if continuation is not None:
             if not policy.capacity_parallel and self._ready_grant(resource) is not None:
                 return None
@@ -1467,15 +1470,41 @@ class Arbiter:
             # that fails the capacity check below is not skipped.
             head = self._ready_grant(resource, skip_models=() if slotted else active_models)
             aged = self._aged_head(resource, time.time())
-            if aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged):
-                return None
-            if self._passes_registry_head(resource, head):
-                return None
+            if ((aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged))
+                    or self._passes_registry_head(resource, head)):
+                return self._pass_without_memory(owners, permitted_model, permitted_pair, head) if passing else None
         if head is None or (head['model'] in active_models and not slotted) or head['release_requested']:
-            return None
+            return self._pass_without_memory(owners, permitted_model, permitted_pair, head) if passing else None
         models = active_models | {head['model']}
         if not policy.capacity_parallel and not models <= set(policy.parallel_models):
             return None
+        if not self._beside_owners(owners, head, continuation):
+            return None
+        # Preference comes from the saved grant, not the worker _ready_grant chose.
+        saved = self.db.execute('SELECT * FROM grants WHERE id=?', (head['id'],)).fetchone()
+        if slotted:
+            holders = self._slot_holders(resource)
+            for candidate in self._slot_order(saved, holders):
+                if not self._has_slot(head, candidate, holders):
+                    continue
+                if candidate in active_models:
+                    # Joins a worker already loaded and serving: no new memory.
+                    if permitted_model is None or permitted_model(resource, candidate) is True:
+                        return dict(head, model=candidate)
+                elif all(permitted_pair(resource, model, candidate) is True for model in active_models):
+                    return dict(head, model=candidate)
+            return self._pass_without_memory(owners, permitted_model, permitted_pair, head) if passing else None
+        candidates = self._workers_for(saved)
+        parked = self._parked_workers(resource) if continuation is None else ()
+        for candidate in candidates:
+            if candidate not in active_models and self._past_parked_worker(head, candidate, parked) and all(
+                    permitted_pair(resource, model, candidate) is True for model in active_models):
+                return dict(head, model=candidate)
+        return None
+
+    def _beside_owners(self, owners, head, continuation=None):
+        """Whether `head`'s queued call may run beside `owners`: each owner has its call, all chat."""
+        policy = self.stint_policy
         executions = [owner['active_execution'] for owner in owners]
         if policy.capacity_parallel:
             # A turn already holding a second lane can resume even if its
@@ -1483,7 +1512,7 @@ class Arbiter:
             idle_call = self._idle_completed_call if continuation is not None else self._held_tool_call
             executions = [call or idle_call(owner) for owner, call in zip(owners, executions)]
         if not all(executions):
-            return None
+            return False
         placeholders = ','.join('?' for _ in executions)
         # An active execution-scoped child takes its parked parent's place and
         # FIFO position, on its parent's offering or another model (a vision
@@ -1500,28 +1529,56 @@ class Arbiter:
                     AND p.resource=g.resource AND p.owner=g.owner
                     AND g.queue_order=h.parent_queue_order))""",
             (*executions, head['id'], policy.capacity_parallel)).fetchall()
-        if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
-            return None
-        # Preference comes from the saved grant, not the worker _ready_grant chose.
-        saved = self.db.execute('SELECT * FROM grants WHERE id=?', (head['id'],)).fetchone()
-        if slotted:
-            holders = self._slot_holders(resource)
-            for candidate in self._slot_order(saved, holders):
-                if not self._has_slot(head, candidate, holders):
+        return len(rows) == len(owners) + 1 and all(row['operation'] == 'chat' for row in rows)
+
+    def _pass_without_memory(self, owners, permitted_model, permitted_pair, head):
+        """A later call that needs no new memory, when the parallel lane's head cannot start.
+
+        claude-producer, task 1931 (10 Dec): a head that cannot start keeps
+        first claim on new memory, but it no longer blocks work that needs
+        none. With engine slots that is a call that joins a worker an owner is
+        running on, while it has a free slot, or a call whose turn (or parked
+        parent) already holds a slot on its worker. Anything that needs a new
+        reservation still waits behind the head, in order. On Obelisk on
+        9 Dec, a vision call that could not start held every pooled turn
+        from 18:56 to 23:03 UTC while engine A ran one call.
+
+        A pass never joins a worker a parked turn may lend (rule 3b: its own
+        tool's service lease, or its own dependency child). Another holder
+        there would keep the lend refused, and that lend is the head's next
+        memory. A call placed after a foreign registry head joins only a
+        running worker. The worker's own permission still decides, and a
+        worker no owner runs on also needs the pair permission, which a cold
+        worker without a granted reservation does not get.
+        """
+        resource = owners[0]['resource']
+        active_models = {owner['model'] for owner in owners}
+        holders = self._slot_holders(resource)
+        lent = ({worker for worker, _ in self.tool_lenders(resource)}
+                | {worker for _, worker, _ in self.dependency_lenders(resource)})
+        arrival = self.foreign_head_arrivals.get(resource)
+        skip = head['id'] if head is not None else ''
+        for row in self.db.execute("""SELECT g.* FROM grants g
+                WHERE g.resource=? AND g.state='queued' AND g.id!=? AND g.release_requested=0 AND EXISTS
+                (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+                ORDER BY g.queue_order""", (resource, skip)).fetchall():
+            after_foreign = self._passes_external_head(arrival, row)
+            parents = self._slot_parents(row['id'])
+            for worker in self._slot_order(row, holders):
+                held = holders.get(worker, set())
+                own = row['id'] in held or bool(parents & held)
+                if worker in lent or not self._has_slot(row, worker, holders):
                     continue
-                if candidate in active_models:
-                    # Joins a worker already loaded and serving: no new memory.
-                    if permitted_model is None or permitted_model(resource, candidate) is True:
-                        return dict(head, model=candidate)
-                elif all(permitted_pair(resource, model, candidate) is True for model in active_models):
-                    return dict(head, model=candidate)
-            return None
-        candidates = self._workers_for(saved)
-        parked = self._parked_workers(resource) if continuation is None else ()
-        for candidate in candidates:
-            if candidate not in active_models and self._past_parked_worker(head, candidate, parked) and all(
-                    permitted_pair(resource, model, candidate) is True for model in active_models):
-                return dict(head, model=candidate)
+                if worker not in active_models and (after_foreign or not own):
+                    continue
+                if permitted_model is not None and permitted_model(resource, worker) is not True:
+                    continue
+                if worker not in active_models and not all(
+                        permitted_pair(resource, model, worker) is True for model in active_models):
+                    continue
+                if self._beside_owners(owners, row):
+                    return dict(row, model=worker)
+                break
         return None
 
     def dispatch_next(self, resource, *, permitted_model=None, permitted_pair=None):
