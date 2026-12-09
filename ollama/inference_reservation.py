@@ -317,7 +317,8 @@ class InitialReservations:
                 # budget). A live or unknown row keeps its exact dimensions.
                 if (row['resource'], row['memory_mb'], row['ttl_seconds'], row['exclusive']) != (
                         resource, memory_mb, ttl_seconds, exclusive):
-                    raise Conflict('reservation dimensions changed; reconcile saved allocation')
+                    row = self._retire_resized(db, model, row)
+            if row is not None and row['state'] not in ('refused', 'retired'):
                 if row['state'] in ('queued', 'reserved'):
                     lease = self._observe_waiting(db, row)
                     if consume:
@@ -402,81 +403,104 @@ class InitialReservations:
             raise ValueError('configured model and trusted provider observation required')
         confirm_absent = getattr(self, '_provider_absence', {}).get(model, confirm_absent)
         with self._owned() as db:
-            row = db.execute('SELECT * FROM initial_reservations WHERE model=?', (model,)).fetchone()
-            if row is None or not row['lease_id']:
-                raise Conflict('no exact initial lease identity to reconcile')
+            return self._reconcile_absent_locked(db, model, confirm_absent)
+
+    def _retire_resized(self, db, model, row):
+        """Retire a saved row the provider never loaded, so new dimensions can queue.
+
+        A gateway restarted with a changed size (e.g. 60G -> 46G engines) finds
+        its old queued/reserved row and cannot re-POST under the old size or
+        the new. Only a row the provider never consumed qualifies, and only
+        with this provider's own bound absence observer: the same exact-ID,
+        fresh-absence retirement reconcile_absent runs, under the same fence.
+        A handed-off, unknown or retiring row still needs explicit reconciliation.
+        """
+        observe = getattr(self, '_provider_absence', {}).get(model)
+        if row['state'] not in ('queued', 'reserved') or observe is None:
+            raise Conflict('reservation dimensions changed; reconcile saved allocation')
+        retired = self._reconcile_absent_locked(db, model, observe)
+        log.info("Retired resized reservation lease=%s resource=%s model=%s state=%s "
+                 "memory_mb=%s exclusive=%s before new demand",
+                 retired['lease_id'], row['resource'], model, row['state'],
+                 row['memory_mb'], row['exclusive'])
+        return db.execute('SELECT * FROM initial_reservations WHERE model=?', (model,)).fetchone()
+
+    def _reconcile_absent_locked(self, db, model, confirm_absent):
+        row = db.execute('SELECT * FROM initial_reservations WHERE model=?', (model,)).fetchone()
+        if row is None or not row['lease_id']:
+            raise Conflict('no exact initial lease identity to reconcile')
+        try:
+            absent = confirm_absent(model)
+        except Exception:
+            raise Conflict('provider absence is unknown') from None
+        if absent is not True:
+            raise Conflict('provider absence is not confirmed')
+        try:
+            leases = self.client.list_leases(resource_id=row['resource'], service_id=self.service)
+        except Exception:
+            raise Conflict('exact lease observation is unknown') from None
+        if not isinstance(leases, list):
+            raise Conflict('exact lease observation is invalid')
+        # An ordinary unload may follow the existing sizing replacement.
+        # Reconcile each exact known successor too; do not infer that a
+        # lost resize POST created nothing merely because the model is gone.
+        sizes = db.execute('SELECT * FROM sizing_reconciliations WHERE model=?', (model,)).fetchall()
+        for sizing in sizes:
+            if sizing['state'] in ('refused','retired'):
+                continue
+            successor = sizing['successor']
+            if not successor:
+                raise Conflict('sizing allocation identity unknown; cannot retire residency')
+            found = [lease for lease in leases if isinstance(lease,dict) and lease.get('id')==successor]
+            if len(found)!=1:
+                raise Conflict('exact sizing successor is unconfirmed')
+            known = found[0]
+            if (known.get('agent_id')!=self.owner or known.get('service_id')!=self.service
+                    or known.get('resource_id')!=row['resource'] or known.get('exclusive')!=0
+                    or type(known.get('memory_mb')) is not int or known['memory_mb']!=sizing['memory_mb']
+                    or known.get('status') not in ('active','queued','released','expired','cancelled')):
+                raise Conflict('sizing successor ownership or state differs')
+            if known['status'] in ('active','queued') or needs_settlement(known):
+                try:
+                    if confirm_absent(model) is not True:
+                        raise Conflict('provider absence changed before sizing release')
+                    released = self.client.release_lease(successor)
+                except Exception:
+                    raise Conflict('sizing release unconfirmed; reconcile same saved ID') from None
+                if not isinstance(released,dict) or released.get('status') not in ('released', 'cancelled', 'settled'):
+                    raise Conflict('sizing release unconfirmed')
+            db.execute("UPDATE sizing_reconciliations SET state='retired' WHERE model=? AND predecessor=?",
+                       (model,sizing['predecessor']))
+        matches = [lease for lease in leases if isinstance(lease, dict) and lease.get('id') == row['lease_id']]
+        if len(matches) != 1:
+            raise Conflict('registry does not prove the exact saved lease')
+        lease = matches[0]
+        if (lease.get('agent_id') != self.owner or lease.get('service_id') != self.service or
+                lease.get('resource_id') != row['resource'] or not matches_claim(row, lease)):
+            raise Conflict('exact lease ownership or dimensions differ')
+        if lease.get('status') not in ('active', 'queued', 'released', 'expired', 'cancelled'):
+            raise Conflict('exact lease state is unknown')
+        if lease['status'] in ('active', 'queued') or needs_settlement(lease):
+            # Recheck after network I/O; the admission owner must still
+            # exclude new work. Silence/metadata failure never means absent.
             try:
                 absent = confirm_absent(model)
             except Exception:
                 raise Conflict('provider absence is unknown') from None
             if absent is not True:
-                raise Conflict('provider absence is not confirmed')
+                raise Conflict('provider absence changed before release')
+            db.execute("UPDATE initial_reservations SET state='retiring' WHERE model=?", (model,))
             try:
-                leases = self.client.list_leases(resource_id=row['resource'], service_id=self.service)
+                receipt = self.client.release_lease(row['lease_id'])
             except Exception:
-                raise Conflict('exact lease observation is unknown') from None
-            if not isinstance(leases, list):
-                raise Conflict('exact lease observation is invalid')
-            # An ordinary unload may follow the existing sizing replacement.
-            # Reconcile each exact known successor too; do not infer that a
-            # lost resize POST created nothing merely because the model is gone.
-            sizes = db.execute('SELECT * FROM sizing_reconciliations WHERE model=?', (model,)).fetchall()
-            for sizing in sizes:
-                if sizing['state'] in ('refused','retired'):
-                    continue
-                successor = sizing['successor']
-                if not successor:
-                    raise Conflict('sizing allocation identity unknown; cannot retire residency')
-                found = [lease for lease in leases if isinstance(lease,dict) and lease.get('id')==successor]
-                if len(found)!=1:
-                    raise Conflict('exact sizing successor is unconfirmed')
-                known = found[0]
-                if (known.get('agent_id')!=self.owner or known.get('service_id')!=self.service
-                        or known.get('resource_id')!=row['resource'] or known.get('exclusive')!=0
-                        or type(known.get('memory_mb')) is not int or known['memory_mb']!=sizing['memory_mb']
-                        or known.get('status') not in ('active','queued','released','expired','cancelled')):
-                    raise Conflict('sizing successor ownership or state differs')
-                if known['status'] in ('active','queued') or needs_settlement(known):
-                    try:
-                        if confirm_absent(model) is not True:
-                            raise Conflict('provider absence changed before sizing release')
-                        released = self.client.release_lease(successor)
-                    except Exception:
-                        raise Conflict('sizing release unconfirmed; reconcile same saved ID') from None
-                    if not isinstance(released,dict) or released.get('status') not in ('released', 'cancelled', 'settled'):
-                        raise Conflict('sizing release unconfirmed')
-                db.execute("UPDATE sizing_reconciliations SET state='retired' WHERE model=? AND predecessor=?",
-                           (model,sizing['predecessor']))
-            matches = [lease for lease in leases if isinstance(lease, dict) and lease.get('id') == row['lease_id']]
-            if len(matches) != 1:
-                raise Conflict('registry does not prove the exact saved lease')
-            lease = matches[0]
-            if (lease.get('agent_id') != self.owner or lease.get('service_id') != self.service or
-                    lease.get('resource_id') != row['resource'] or not matches_claim(row, lease)):
-                raise Conflict('exact lease ownership or dimensions differ')
-            if lease.get('status') not in ('active', 'queued', 'released', 'expired', 'cancelled'):
-                raise Conflict('exact lease state is unknown')
-            if lease['status'] in ('active', 'queued') or needs_settlement(lease):
-                # Recheck after network I/O; the admission owner must still
-                # exclude new work. Silence/metadata failure never means absent.
-                try:
-                    absent = confirm_absent(model)
-                except Exception:
-                    raise Conflict('provider absence is unknown') from None
-                if absent is not True:
-                    raise Conflict('provider absence changed before release')
-                db.execute("UPDATE initial_reservations SET state='retiring' WHERE model=?", (model,))
-                try:
-                    receipt = self.client.release_lease(row['lease_id'])
-                except Exception:
-                    raise Conflict('lease release outcome unknown; reconcile same saved ID') from None
-                if not isinstance(receipt, dict) or receipt.get('status') not in ('released', 'cancelled', 'settled'):
-                    raise Conflict('lease release is not confirmed')
-                log.info(
-                    "Reconciled absent provider reservation lease=%s resource=%s model=%s "
-                    "intent_state=%s previous_lease_status=%s release_status=%s",
-                    row['lease_id'], row['resource'], model, row['state'],
-                    lease['status'], receipt['status'],
-                )
-            db.execute("UPDATE initial_reservations SET state='retired' WHERE model=?", (model,))
-            return {'lease_id':row['lease_id'], 'state':'retired'}
+                raise Conflict('lease release outcome unknown; reconcile same saved ID') from None
+            if not isinstance(receipt, dict) or receipt.get('status') not in ('released', 'cancelled', 'settled'):
+                raise Conflict('lease release is not confirmed')
+            log.info(
+                "Reconciled absent provider reservation lease=%s resource=%s model=%s "
+                "intent_state=%s previous_lease_status=%s release_status=%s",
+                row['lease_id'], row['resource'], model, row['state'],
+                lease['status'], receipt['status'],
+            )
+        db.execute("UPDATE initial_reservations SET state='retired' WHERE model=?", (model,))
+        return {'lease_id':row['lease_id'], 'state':'retired'}
