@@ -249,7 +249,7 @@ class CapacityAdmission(unittest.TestCase):
         self.journal.request_yield(parent, 'seat')
         self.assertEqual(self.dispatch()['execution']['id'], waiting)
 
-    def test_different_offering_child_waits_for_peer_handoff(self):
+    def test_different_model_child_waits_without_pair_permission(self):
         _, first = self.enqueue('a', 'parent')
         peer, other = self.enqueue('b', 'peer')
         self.dispatch()
@@ -259,9 +259,56 @@ class CapacityAdmission(unittest.TestCase):
         child = self.journal.submit('seat', 'child', 'gpu-0', 'vision', lifetime='execution')
         call = self.journal.enqueue(child['id'], 'seat', 'vision', {'operation':'chat'},
                                     yield_grant_keys=('parent',))
-        self.assertIsNone(self.dispatch())
+        self.assertIsNone(self.dispatch(False))
+        self.assertIsNone(self.dispatch(None))
         self.journal.request_release(peer, 'seat')
-        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.assertEqual(self.dispatch(False)['execution']['id'], call['id'])
+
+    def test_held_turns_vision_child_runs_while_peer_turn_dispatches(self):
+        # 9 Dec 09:52-10:06 UTC, Obelisk (task 1925): Creative's turn on B
+        # called vision while Obelisk's turn held A. The vision call waited
+        # 829 s and B sat idle, with two pinned B calls queued behind it.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = Arbiter(Path(temp.name) / 'pooled.sqlite', stint_policy=StintPolicy(
+            capacity_parallel=True, worker_groups={'eng': ['eng', 'eng-b']}))
+        self.addCleanup(journal.close)
+        tools = {'choices': [{'finish_reason': 'tool_calls'}]}
+
+        def start(owner, key):
+            grant = journal.submit(owner, key, 'gpu-0', 'eng')
+            return grant, journal.enqueue(grant['id'], owner, key, {'operation': 'chat'})
+
+        def dispatch():
+            return journal.dispatch_next('gpu-0', permitted_model=lambda *_: True,
+                                         permitted_pair=lambda *_: True)
+
+        peer, peer_call = start('obelisk', 'peer-turn')
+        self.assertEqual(dispatch()['grant']['model'], 'eng')
+        parent, parent_call = start('creative', 'parent-turn')
+        self.assertEqual(dispatch()['grant']['model'], 'eng-b')
+        _, waiter = start('producer', 'waiter')
+        journal.finish(parent_call['id'], tools)
+        child = journal.submit('creative', 'vision', 'gpu-0', 'vision', lifetime='execution')
+        vision = journal.enqueue(child['id'], 'creative', 'vision', {'operation': 'chat'},
+                                 yield_grant_keys=('parent-turn',))
+        # The peer is mid-call on A; the child takes its parent's place at once.
+        item = dispatch()
+        self.assertEqual(item['execution']['id'], vision['id'])
+        self.assertEqual(journal.execution(peer_call['id'], 'obelisk')['state'], 'running')
+        # Tool waits still hold: the parent's worker is not lent to the waiter.
+        journal.finish(peer_call['id'], tools)
+        self.assertIsNone(dispatch())
+        self.assertEqual(journal.execution(waiter['id'], 'producer')['state'], 'queued')
+        # The child returns the parent's worker before an unrelated turn can borrow it.
+        journal.finish(vision['id'], {'answer': 'roof is a hip'})
+        self.assertIsNone(dispatch())
+        saved = journal.get(parent['id'], 'creative')
+        self.assertEqual((saved['state'], saved['model']), ('granted', 'eng-b'))
+        resumed = journal.enqueue(parent['id'], 'creative', 'resume', {'operation': 'chat'})
+        item = dispatch()
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (resumed['id'], 'eng-b'))
+        self.assertEqual(journal.execution(waiter['id'], 'producer')['state'], 'queued')
 
     def test_two_tool_dependencies_keep_each_parents_original_place(self):
         a, ax = self.enqueue('a', 'first')
@@ -437,6 +484,39 @@ class PairCapacityEvidence(unittest.TestCase):
         source.permitted_model.return_value = True
         client._backend = lambda _: 'http://same'
         self.assertFalse(allowed())
+
+    def test_native_worker_runs_beside_a_resident_vision_model_on_its_own_lease(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from .inference_capacity_source import ManagerCapacitySource
+
+        runtime = SimpleNamespace(capacity=SimpleNamespace())
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        vision = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit'
+        engine = SimpleNamespace(name='engine')
+        source.native_lifecycle = lambda model: engine if model == 'eng' else None
+        source.native_leases['gpu', 'eng'] = ('lease-eng', time.time() + 120, 'exec-1')
+        source.observed_residency['gpu', vision] = (vision, SimpleNamespace(backend='mlx-vlm'), 'lease-vlm')
+        self.assertTrue(source.permitted_pair('gpu', 'eng', vision))
+        self.assertTrue(source.permitted_pair('gpu', vision, 'eng'))
+        source.permitted_model.return_value = None
+        self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
+        source.permitted_model.return_value = True
+        for bad in ((vision, None, None), (vision, SimpleNamespace(backend='mlx-vlm'), 'lease-eng')):
+            source.observed_residency['gpu', vision] = bad
+            self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
+        source.observed_residency['gpu', vision] = (vision, SimpleNamespace(backend='mlx-vlm'), 'lease-vlm')
+        source.native_leases['gpu', 'eng'] = ('lease-eng', time.time() - 1, None)
+        self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
+        source.native_leases.clear()
+        self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
+        source.native_leases['gpu', 'eng'] = ('lease-eng', time.time() + 120, None)
+        source.observed_residency['gpu', 'q6'] = ('q6', SimpleNamespace(backend='ollama'), 'lease-q6')
+        self.assertFalse(source.permitted_pair('gpu', 'eng', 'q6'))
+        source.paused = True
+        self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
 
     def test_native_pair_requires_live_worker_and_distinct_staged_reservation(self):
         import time

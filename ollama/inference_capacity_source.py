@@ -428,6 +428,27 @@ class ManagerCapacitySource:
             return False
         return bool(intent and intent.get('state') == 'reserved' and intent.get('lease_id') == lease)
 
+    def permitted_native_beside_resident(self, resource, native, other):
+        """A native worker and an already-resident vision model with its own lease.
+
+        Each runs in its own process under its own exact reservation (a Splash
+        engine and mlx-vlm on Obelisk), so running both adds no memory. This is
+        what lets a turn's vision tool run while the other engine's turn holds
+        its worker. The native side needs a confirmed lease, running or
+        resident; the vision side must be resident with an exact lease and
+        currently permitted. A cold model never loads beside a native worker
+        here, and other resident models keep the stricter rule.
+        """
+        from .manager import match_vlm_model
+        if self.paused or not match_vlm_model(other):
+            return False
+        held = self.native_leases.get((resource, native))
+        observed = self.observed_residency.get((resource, other))
+        if (not held or not observed or observed[1] is None or not observed[2]
+                or held[0] == observed[2] or held[1] <= time.time()):
+            return False
+        return self.permitted_model(resource, other) is True
+
     def permitted_native_pair(self, resource, first, second, incumbent, candidate):
         running = self.native_leases.get((resource, first))
         staged = self.native_leases.get((resource, second))
@@ -476,6 +497,10 @@ class ManagerCapacitySource:
     def permitted_pair(self, resource, first, second):
         incumbent = self.native_lifecycle(first)
         candidate = self.native_lifecycle(second)
+        if (incumbent is None) != (candidate is None):
+            return self.permitted_native_beside_resident(
+                resource, first if incumbent is not None else second,
+                second if incumbent is not None else first)
         if incumbent is not None or candidate is not None:
             return self.permitted_native_pair(resource, first, second, incumbent, candidate)
         if any(self.permitted_model(resource, name) is not True for name in (first, second)):
