@@ -182,18 +182,43 @@ class EngineSlots(Journal):
         (_, _, call), = self.waiters(1)
         self.started('w1', call, B)                # not a second slot of busy A
 
-    def test_an_ended_turn_goes_back_to_its_last_engine_while_it_has_a_free_slot(self):
-        # I-4's soft affinity with slots: its prefix cache is on A, so A's
-        # free slot wins over empty B. With one slot it would take B.
+    # -- I-4's soft affinity with slots (#251 review) ------------------------------
+    def ended_on_a(self):
+        """Turn 'one' answers on A and yields: unpinned, its cache on A."""
         one, one_call = self.turn('one')
         self.started('one', one_call, A)
         self.journal.finish(one_call, ANSWER)
         self.journal.yield_by_key('one', 'turn', 'first')
         self.assertEqual(self.grant('one', one)['worker_assigned'], 0)
+        return one
+
+    def test_an_ended_turn_leaves_its_running_last_engine_for_an_empty_one(self):
+        # Sharing a running engine slows both turns' remaining calls; the
+        # cold prompt on empty B is paid once.
+        one = self.ended_on_a()
         (_, _, busy), = self.waiters(1)
-        self.started('w1', busy, A)                # A is empty, B too: group order
+        self.started('w1', busy, A)                # both empty: group order
         follow = self.call('one', one, 'next-turn')
-        self.started('one', follow, A)             # shares busy A, not empty B
+        self.started('one', follow, B)
+        self.assertEqual(self.state('w1', busy), 'running')
+
+    def test_an_ended_turn_keeps_its_last_engine_when_only_parked_turns_hold_it(self):
+        one = self.ended_on_a()
+        (_, _, parked), = self.waiters(1)
+        self.started('w1', parked, A)
+        self.tool_round('w1', parked)              # A: a parked holder, nothing running
+        follow = self.call('one', one, 'next-turn')
+        self.started('one', follow, A)             # cache wins over empty B
+
+    def test_an_ended_turn_keeps_its_running_last_engine_when_no_engine_is_empty(self):
+        one = self.ended_on_a()
+        (_, _, busy), = self.waiters(1)
+        self.started('w1', busy, A)
+        (_, _, parked), = self.waiters(1, start=2)
+        self.started('w2', parked, B)              # new turn: the less-held engine
+        self.tool_round('w2', parked)              # B: a holder and free slots
+        follow = self.call('one', one, 'next-turn')
+        self.started('one', follow, A)             # no empty engine: cache wins
         self.assertEqual(self.state('w1', busy), 'running')
 
     # -- doc 1205 §3 rule 1: a turn's follow-up returns to its own slot ----------

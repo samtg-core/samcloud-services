@@ -723,16 +723,28 @@ class Arbiter:
 
         A grant that has run keeps I-4's soft affinity: the worker it last ran
         on first (its prefix cache is there), then the group order; the first
-        with a free slot wins. A grant that never ran has no cache anywhere,
-        so it takes the least-held worker first (ties in group order) instead
-        of filling the first worker's slots while another stands empty: one
-        Splash engine's total output is 120.7 tok/s alone and 98.7 to 104.5
-        tok/s shared by 2 to 4 calls (doc 1205 §9, 7 Dec).
+        with a free slot wins. Except when a call is running on that worker
+        and another member stands empty (no slot holder at all, so nothing
+        running): then the empty one comes first. Sharing a running engine
+        slows every remaining call of both turns to about 0.6 to 0.7 of its
+        speed, while a cold prompt on the empty one is paid once (median
+        14.65 s, 45 to 62 s near 100K tokens; #251 review). A last worker
+        that is only held by parked or idle turns keeps the cache preference.
+
+        A grant that never ran has no cache anywhere, so it takes the
+        least-held worker first (ties in group order) instead of filling the
+        first worker's slots while another stands empty: one Splash engine's
+        total output is 120.7 tok/s alone and 98.7 to 104.5 tok/s shared by
+        2 to 4 calls (doc 1205 §9, 7 Dec).
         """
         workers = self._workers_for(row)
-        if len(workers) < 2 or self.db.execute(
-                "SELECT 1 FROM executions WHERE grant_id=? AND state!='queued' LIMIT 1",
-                (row['id'],)).fetchone():
+        if len(workers) < 2:
+            return workers
+        if self.db.execute("SELECT 1 FROM executions WHERE grant_id=? AND state!='queued' LIMIT 1",
+                           (row['id'],)).fetchone():
+            empty = tuple(worker for worker in workers[1:] if not holders.get(worker))
+            if empty and self.has_active_model(row['resource'], workers[0]):
+                return (*empty, *(worker for worker in workers if worker not in empty))
             return workers
         return tuple(sorted(workers, key=lambda worker: len(holders.get(worker, ()))))
 
