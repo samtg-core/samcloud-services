@@ -346,7 +346,8 @@ class ManagerCapacitySource:
         for worker in dict.fromkeys(workers):
             lifecycle = self.native_lifecycle(worker)
             if (lifecycle is None or self.runtime.settings.models.get(worker) != resource
-                    or journal.has_active_model(resource, worker)):
+                    or journal.has_active_model(resource, worker)
+                    or journal.shares_worker(resource, worker)):  # another turn holds a slot
                 continue
             mb = self._own_lease_mb(registry, lifecycle)
             if mb is not None and shortfall <= mb:
@@ -702,8 +703,11 @@ class ManagerCapacitySource:
                         and resident.execution == candidate.worker.execution and candidate.resident_ready())
             return self._reserved_cold_native(resource, second, candidate, staged)
         if reason == 'native_worker_active':
-            owns = (execution is not None and incumbent.active.get(execution) == (lease, worker.binding)
-                    and worker.execution == execution)
+            # With engine slots the process passes between the calls sharing
+            # it (doc 1205 I-3); the observed lease and binding still decide.
+            owner = worker.execution if getattr(incumbent, 'slots', 1) > 1 else execution
+            owns = (owner is not None and incumbent.active.get(owner) == (lease, worker.binding)
+                    and worker.execution == owner)
         elif reason == 'native_worker_resident':
             resident = incumbent.resident
             owns = (execution is None and not incumbent.active and resident is not None
@@ -799,6 +803,11 @@ class ManagerCapacitySource:
                 return True if native.resident_ready() else None
             if reason == 'native_worker_resident':
                 return False if native.active else None
+            if native.active and getattr(native, 'slots', 1) > 1:
+                # Engine slots (doc 1205 I-3): a running worker takes another
+                # call in a free slot with no new memory. Full or unconfirmed
+                # is not lost capacity, so it never reads as unavailable.
+                return True if native.joinable() else None
         state = self.last_model.get(key,{}).get('state')
         if state == 'unavailable':
             return False

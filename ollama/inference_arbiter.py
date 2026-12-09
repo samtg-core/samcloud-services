@@ -103,7 +103,18 @@ class StintPolicy:
     # A public offering may use any of these independently configured backends.
     worker_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
+    # Doc 1205 I-3: each worker of a worker group serves up to this many calls
+    # at once, and a turn holds one slot, not the whole worker. A parked turn
+    # (its own tool round, its dependency child, a return) keeps its slot and
+    # its KV cache while another turn runs in another slot. 1 is exactly the
+    # one-holder-per-worker scheduling. Workers outside worker groups always
+    # have one slot. Slots add no memory: the worker's one reservation covers
+    # every slot (Splash gives each of its --max-concurrent-requests the full
+    # context inside --max-memory).
+    slots_per_worker: int = 1
+
     PRIORITY_RANK = {'low': 0, 'normal': 1, 'high': 2}
+    MAX_SLOTS_PER_WORKER = 8
 
     def rank(self, model):
         return self.PRIORITY_RANK[dict(self.priority).get(model, 'normal')]
@@ -112,9 +123,20 @@ class StintPolicy:
     def parallel_enabled(self):
         return self.capacity_parallel or bool(self.parallel_models)
 
+    def slots(self, model):
+        """How many calls and parked turns this worker can hold at once."""
+        if self.slots_per_worker > 1 and any(model in members for _, members in self.worker_groups):
+            return self.slots_per_worker
+        return 1
+
     def __post_init__(self):
         if type(self.capacity_parallel) is not bool or (self.capacity_parallel and self.parallel_models):
             raise ValueError("choose either capacity-based or legacy model-pair scheduling")
+        if (type(self.slots_per_worker) is not int
+                or not 1 <= self.slots_per_worker <= self.MAX_SLOTS_PER_WORKER):
+            raise ValueError(f'slots_per_worker must be an integer from 1 to {self.MAX_SLOTS_PER_WORKER}')
+        if self.slots_per_worker > 1 and not self.worker_groups:
+            raise ValueError('slots_per_worker above 1 requires capacity-managed worker groups')
         groups = self.worker_groups.items() if isinstance(self.worker_groups, Mapping) else self.worker_groups
         normalized = []
         claimed = set()
@@ -290,8 +312,21 @@ class Arbiter:
             if stint_policy and stint_policy.capacity_parallel:
                 self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_primary_owner ON grants(resource) "
                                 "WHERE state IN ('granted','uncertain') AND parallel_slot=0")
-                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_model ON grants(resource,model) "
-                                "WHERE state IN ('granted','uncertain')")
+                if stint_policy.slots_per_worker > 1:
+                    # Several owners share one worker; dispatch counts them
+                    # against its slots (doc 1205 I-3).
+                    self.db.execute('DROP INDEX IF EXISTS one_owner_per_model')
+                elif self.db.execute("""SELECT 1 FROM grants WHERE state IN ('granted','uncertain')
+                        GROUP BY resource,model HAVING COUNT(*)>1 LIMIT 1""").fetchone():
+                    # Back from engine slots with two owners still on one
+                    # worker: dispatch admits no further one (one slot each),
+                    # and the index returns on the first open after they end.
+                    logging.getLogger(__name__).warning(
+                        'Inference journal has several owners on one worker; '
+                        'one_owner_per_model waits until they end')
+                else:
+                    self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_owner_per_model ON grants(resource,model) "
+                                    "WHERE state IN ('granted','uncertain')")
                 self.db.execute('DROP INDEX IF EXISTS one_owner_per_slot')
                 self.db.execute('DROP INDEX IF EXISTS one_resource_owner')
             elif stint_policy and stint_policy.parallel_models:
@@ -404,12 +439,21 @@ class Arbiter:
             ORDER BY g.queue_order""", (resource, excluding)).fetchall()
         if external_arrival is None:
             external_arrival = self.foreign_head_arrivals.get(resource)
-        parked = self._parked_workers(resource, excluding)
+        slotted = self._slotted
+        if slotted:
+            holders = self._slot_holders(resource, excluding)
+        else:
+            parked = self._parked_workers(resource, excluding)
         for row in rows:
             if self._passes_external_head(external_arrival, row):
                 continue
-            for worker in self._workers_for(row):
-                if worker in skip_models or not self._past_parked_worker(row, worker, parked):
+            for worker in (self._slot_order(row, holders) if slotted else self._workers_for(row)):
+                if worker in skip_models:
+                    continue
+                if slotted:
+                    if not self._has_slot(row, worker, holders):
+                        continue
+                elif not self._past_parked_worker(row, worker, parked):
                     continue
                 if permitted_model is None or permitted_model(resource, worker) is True:
                     return dict(row, model=worker)
@@ -515,8 +559,12 @@ class Arbiter:
                 and self.stint_policy.rank(candidate['model']) <= self.stint_policy.rank(aged['model']))
 
     def earlier_resident_work(self, resource, models, external_arrival):
-        """Can a waiting turn use an existing worker before this outside job?"""
-        occupied = {r[0] for r in self.db.execute(
+        """Can a waiting turn use an existing worker before this outside job?
+
+        With engine slots an occupied worker still has room until its slots
+        are held, which _ready_grant counts itself.
+        """
+        occupied = () if self._slotted else {r[0] for r in self.db.execute(
             "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')", (resource,))}
         return self._ready_grant(resource, permitted_model=lambda _, model: model in models,
                                  skip_models=occupied, external_arrival=external_arrival) is not None
@@ -609,6 +657,97 @@ class Arbiter:
             return (row['model'],)
         return tuple(dict.fromkeys((row['model'], *group))) if row['model'] in group else group
 
+    @property
+    def _slotted(self):
+        """Engine slots are on (doc 1205 I-3): workers are counted, not taken."""
+        return bool(self.stint_policy and self.stint_policy.slots_per_worker > 1)
+
+    def _slot_holders(self, resource, excluding=''):
+        """worker -> ids of the grants holding one of its slots (doc 1205 I-3).
+
+        An owner holds a slot whether its call runs, it sits between calls or
+        it is quarantined (uncertain). So does a turn parked within its turn,
+        which keeps its worker's KV cache: on its own tool round
+        (external_wait inside the idle grace, or external_return with its
+        next call queued) or on its dependency (dependency_wait or
+        dependency_return with an open continuation). A parent whose child
+        runs on the parent's own worker has handed its slot to that child, so
+        the pair holds one slot. Engine slots only; without them a parked turn
+        is _parked_workers' business.
+        """
+        cutoff = self._parked_cutoff()
+        holders = {}
+        for row in self.db.execute("""SELECT id,model FROM grants g WHERE resource=? AND id!=? AND (
+                state IN ('granted','uncertain')
+                OR (state='queued' AND release_requested=0 AND worker_assigned=1
+                    AND lifetime='work_session' AND (
+                    (handoff_reason='external_wait'
+                     AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?)))
+                    OR handoff_reason='external_return'
+                    OR (handoff_reason IN ('dependency_wait','dependency_return')
+                        AND EXISTS (SELECT 1 FROM dependency_continuations h WHERE h.parent_grant_id=g.id
+                                    AND h.phase IN ('pending','active','returned'))
+                        AND NOT EXISTS (SELECT 1 FROM dependency_continuations h
+                            JOIN executions e ON e.id=h.execution_id JOIN grants c ON c.id=e.grant_id
+                            WHERE h.parent_grant_id=g.id AND h.phase='active' AND c.model=g.model
+                            AND c.state IN ('granted','uncertain'))))))""",
+                (resource, excluding, cutoff, cutoff)):
+            holders.setdefault(row['model'], set()).add(row['id'])
+        return holders
+
+    def _slot_parents(self, grant_id):
+        """Parked parents whose place this grant's queued call took: their slot is the call's."""
+        return {row[0] for row in self.db.execute("""SELECT h.parent_grant_id FROM dependency_continuations h
+            JOIN executions e ON e.id=h.execution_id WHERE e.grant_id=? AND e.state='queued'
+            AND h.phase IN ('pending','active')""", (grant_id,))}
+
+    def _has_slot(self, row, worker, holders):
+        """Whether `row` can run on `worker`: its own slot, its parent's, or a free one."""
+        others = set(holders.get(worker, ())) - {row['id']}
+        if others:
+            others -= self._slot_parents(row['id'])
+        return len(others) < self.stint_policy.slots(worker)
+
+    def shares_worker(self, resource, worker):
+        """Engine slots: more than one grant holds a slot on this worker.
+
+        Rule 3b lends a worker only when the lending turn is its sole holder;
+        another turn running or parked in a second slot keeps it loaded.
+        Always False without engine slots, where nothing else changes.
+        """
+        required(resource)
+        return self._slotted and len(self._slot_holders(resource).get(worker, ())) > 1
+
+    def _slot_order(self, row, holders):
+        """The grant's workers in order of preference, with engine slots.
+
+        A grant that has run keeps I-4's soft affinity: the worker it last ran
+        on first (its prefix cache is there), then the group order; the first
+        with a free slot wins. Except when a call is running on that worker
+        and another member stands empty (no slot holder at all, so nothing
+        running): then the empty one comes first. Sharing a running engine
+        slows every remaining call of both turns to about 0.6 to 0.7 of its
+        speed, while a cold prompt on the empty one is paid once (median
+        14.65 s, 45 to 62 s near 100K tokens; #251 review). A last worker
+        that is only held by parked or idle turns keeps the cache preference.
+
+        A grant that never ran has no cache anywhere, so it takes the
+        least-held worker first (ties in group order) instead of filling the
+        first worker's slots while another stands empty: one Splash engine's
+        total output is 120.7 tok/s alone and 98.7 to 104.5 tok/s shared by
+        2 to 4 calls (doc 1205 §9, 7 Dec).
+        """
+        workers = self._workers_for(row)
+        if len(workers) < 2:
+            return workers
+        if self.db.execute("SELECT 1 FROM executions WHERE grant_id=? AND state!='queued' LIMIT 1",
+                           (row['id'],)).fetchone():
+            empty = tuple(worker for worker in workers[1:] if not holders.get(worker))
+            if empty and self.has_active_model(row['resource'], workers[0]):
+                return (*empty, *(worker for worker in workers if worker not in empty))
+            return workers
+        return tuple(sorted(workers, key=lambda worker: len(holders.get(worker, ()))))
+
     def _release_worker(self, grant_id):
         """Turn end: the grant's next call may start on any free worker of its group.
 
@@ -680,14 +819,27 @@ class Arbiter:
     def _pending_worker_assignments(self, resource):
         """Project queued demand onto physical reservations in arrival order."""
         groups = dict(self.stint_policy.worker_groups)
+        rows = self.db.execute("""SELECT g.* FROM grants g
+                WHERE g.resource=? AND g.release_requested=0 AND g.state IN ('queued','granted')
+                AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
+                ORDER BY g.queue_order,g.seq""", (resource,)).fetchall()
+        if self._slotted:
+            # Each projected call takes a slot, so later waiters spread to
+            # the worker that still has one.
+            holders = self._slot_holders(resource)
+            for row in rows:
+                worker = row['model']
+                if not row['worker_assigned'] and row['offering'] in groups:
+                    worker = next((name for name in self._slot_order(row, holders)
+                                   if self._has_slot(row, name, holders)), worker)
+                holders.setdefault(worker, set()).add(row['id'])
+                yield row, worker
+            return
         occupied = {r[0] for r in self.db.execute(
             "SELECT model FROM grants WHERE resource=? AND state IN ('granted','uncertain')",
             (resource,))}
         parked = self._parked_workers(resource)
-        for row in self.db.execute("""SELECT g.* FROM grants g
-                WHERE g.resource=? AND g.release_requested=0 AND g.state IN ('queued','granted')
-                AND EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
-                ORDER BY g.queue_order,g.seq""", (resource,)):
+        for row in rows:
             worker = row['model']
             if not row['worker_assigned'] and row['offering'] in groups:
                 worker = next((name for name in self._workers_for(row) if name not in occupied
@@ -1254,7 +1406,17 @@ class Arbiter:
         last = self._idle_completed_call(owner)
         return last if last and (self._ended_with_tool_calls(last) or self._has_return_credit(owner['id'])) else None
 
-    def _parallel_candidate(self, owners, permitted_pair, *, continuation=None):
+    def _parallel_candidate(self, owners, permitted_pair, *, continuation=None, permitted_model=None):
+        """Another call beside the running owners: a second lane, or with engine slots a free slot.
+
+        Without engine slots each owner takes its worker, so the call must go
+        to a worker no owner is on, and the capacity source's pair permission
+        decides whether both fit. With engine slots (doc 1205 I-3) the same
+        lanes become counts: the call may join a worker an owner is already
+        on while that worker has a free slot. That adds no memory (one
+        reservation covers every slot), so it needs only the worker's own
+        permission, not a pair. A worker no owner is on still needs the pair.
+        """
         policy = self.stint_policy
         if not policy or not policy.parallel_enabled or permitted_pair is None:
             return None
@@ -1263,6 +1425,7 @@ class Arbiter:
             return None
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
+        slotted = self._slotted
         if continuation is not None:
             if not policy.capacity_parallel and self._ready_grant(resource) is not None:
                 return None
@@ -1279,13 +1442,13 @@ class Arbiter:
             # model, and the first ready grant on another model may borrow
             # capacity past it. Order holds within each model, and a candidate
             # that fails the capacity check below is not skipped.
-            head = self._ready_grant(resource, skip_models=active_models)
+            head = self._ready_grant(resource, skip_models=() if slotted else active_models)
             aged = self._aged_head(resource, time.time())
             if aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged):
                 return None
             if self._passes_registry_head(resource, head):
                 return None
-        if head is None or head['model'] in active_models or head['release_requested']:
+        if head is None or (head['model'] in active_models and not slotted) or head['release_requested']:
             return None
         models = active_models | {head['model']}
         if not policy.capacity_parallel and not models <= set(policy.parallel_models):
@@ -1317,7 +1480,20 @@ class Arbiter:
         if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
         # Preference comes from the saved grant, not the worker _ready_grant chose.
-        candidates = self._workers_for(self.db.execute('SELECT * FROM grants WHERE id=?', (head['id'],)).fetchone())
+        saved = self.db.execute('SELECT * FROM grants WHERE id=?', (head['id'],)).fetchone()
+        if slotted:
+            holders = self._slot_holders(resource)
+            for candidate in self._slot_order(saved, holders):
+                if not self._has_slot(head, candidate, holders):
+                    continue
+                if candidate in active_models:
+                    # Joins a worker already loaded and serving: no new memory.
+                    if permitted_model is None or permitted_model(resource, candidate) is True:
+                        return dict(head, model=candidate)
+                elif all(permitted_pair(resource, model, candidate) is True for model in active_models):
+                    return dict(head, model=candidate)
+            return None
+        candidates = self._workers_for(saved)
         parked = self._parked_workers(resource) if continuation is None else ()
         for candidate in candidates:
             if candidate not in active_models and self._past_parked_worker(head, candidate, parked) and all(
@@ -1375,7 +1551,8 @@ class Arbiter:
                 for incumbent in owners:
                     if self._held_tool_call(incumbent):
                         peers = [owner for owner in owners if owner['id'] != incumbent['id']]
-                        if (self._parallel_candidate(peers, permitted_pair, continuation=incumbent) is not None
+                        if (self._parallel_candidate(peers, permitted_pair, continuation=incumbent,
+                                                     permitted_model=permitted_model) is not None
                                 and (permitted_model is None or permitted_model(resource, incumbent['model']) is True)):
                             return self._start_queued_call(incumbent, incumbent['parallel_slot'], now)
             if named_pair and len(owners) == 2:
@@ -1387,7 +1564,7 @@ class Arbiter:
             grant = owners[0] if owners else None
             slot = 0
             if len(owners) > 1 or (grant is not None and grant['active_execution']):
-                grant = self._parallel_candidate(owners, permitted_pair)
+                grant = self._parallel_candidate(owners, permitted_pair, permitted_model=permitted_model)
                 if grant is None:
                     return None
                 if named_pair and owners[0]['parallel_slot']:
@@ -1424,7 +1601,7 @@ class Arbiter:
                 return None
             item = self._start_queued_call(grant, slot, now)
             if item is None and capacity_parallel and len(owners) == 1 and grant['id'] == owners[0]['id']:
-                candidate = self._parallel_candidate(owners, permitted_pair)
+                candidate = self._parallel_candidate(owners, permitted_pair, permitted_model=permitted_model)
                 if candidate is not None and (permitted_model is None or permitted_model(resource, candidate['model']) is True):
                     return self._start_queued_call(candidate, 1, now)
             return item
