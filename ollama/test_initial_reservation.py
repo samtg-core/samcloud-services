@@ -411,6 +411,51 @@ class InitialReservation(unittest.TestCase):
                     store.reserve(state, resource='gpu', service_id='service', memory_mb=200, ttl_seconds=3600)
                 self.client.request_lease.assert_not_called()
 
+    def test_resized_waiting_row_is_retired_after_bound_absence_then_requeued(self):
+        # 9 Dec, Obelisk (task 1925): the restart to 46G engines left B's
+        # queued 61,440 MiB row in place, and every new demand of 47,104 MiB
+        # raised Conflict. B stayed unloaded until the row was retired by hand.
+        for state, status in (('queued', 'queued'), ('reserved', 'active')):
+            with self.subTest(state=state):
+                store = self.open(models={state: 'gpu'})
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute('INSERT INTO initial_reservations VALUES(?,?,?,?,?,?,?,?,0)',
+                               (state, 'gpu', 100, 3600, 'intent', state, 'old', '2099-01-01T00:00:00Z'))
+                observed = []
+                store.bind_provider_absence(state, lambda model: observed.append(model) or True)
+                self.client.list_leases.return_value = [self.lease(id='old', status=status)]
+                self.client.release_lease.reset_mock()
+                self.client.request_lease.reset_mock()
+                self.client.request_lease.return_value = self.receipt | {'lease_id': 'resized'}
+                self.assertEqual(store.reserve(state, resource='gpu', service_id='service',
+                                               memory_mb=200, ttl_seconds=3600), 'resized')
+                self.client.release_lease.assert_called_once_with('old')
+                self.assertEqual(self.client.request_lease.call_args.kwargs['memory_mb'], 200)
+                saved = store.snapshot(state)
+                self.assertEqual((saved['lease_id'], saved['memory_mb'], saved['state']),
+                                 ('resized', 200, 'handed_off'))
+                self.assertTrue(observed)
+
+    def test_resized_row_without_confirmed_absence_or_after_handoff_is_kept(self):
+        for state, absent in (('queued', False), ('queued', None), ('handed_off', True),
+                              ('unknown', True), ('retiring', True)):
+            with self.subTest(state=state, absent=absent):
+                model = f'{state}-{absent}'
+                store = self.open(models={model: 'gpu'})
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute('INSERT INTO initial_reservations VALUES(?,?,?,?,?,?,?,?,0)',
+                               (model, 'gpu', 100, 3600, 'intent', state, 'old', '2099-01-01T00:00:00Z'))
+                store.bind_provider_absence(model, lambda _: absent)
+                self.client.list_leases.return_value = [self.lease(id='old', status='queued')]
+                self.client.release_lease.reset_mock()
+                self.client.request_lease.reset_mock()
+                with self.assertRaises(Conflict):
+                    store.reserve(model, resource='gpu', service_id='service',
+                                  memory_mb=200, ttl_seconds=3600)
+                self.client.release_lease.assert_not_called()
+                self.client.request_lease.assert_not_called()
+                self.assertEqual(store.snapshot(model)['memory_mb'], 100)
+
     def test_capacity_snapshot_can_read_while_reservation_writer_holds_fence(self):
         self.reserve()
         with ThreadPoolExecutor(1) as worker:
