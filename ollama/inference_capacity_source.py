@@ -1079,6 +1079,19 @@ class ManagerCapacitySource:
                         if self.paused or epoch != self.epoch:
                             return
                         journal = self.runtime.queue.supervisor.journal
+                        # Rule 3b: a lent worker belongs to its turn. While the
+                        # turn is away nobody else stages it, so no older waiter
+                        # takes the memory the tool was lent and no row can hold
+                        # a place ahead of the turn. Said whether or not anyone
+                        # waits for it: a plain cold verdict would leave the
+                        # parked turn the group's owner and hold up a new turn
+                        # on the other, free engine. An unused row still retires.
+                        lent = self.lend_state(resource, model)
+                        unused = (model not in pending and saved is not None
+                                  and saved['state'] in ('queued', 'reserved'))
+                        if lent == 'away' and not unused:
+                            publish('unavailable', 'lent_to_tool')
+                            continue
                         if model in pending:
                             if saved is not None and saved['state'] in ('unknown','handed_off','retiring'):
                                 handoff.begin()
@@ -1091,15 +1104,7 @@ class ManagerCapacitySource:
                             # the host reads now: the queue is first come, first
                             # served for every consumer, and a place in line holds
                             # no bytes. The physical check below gates the load.
-                            # Rule 3b: a lent worker belongs to its turn. While
-                            # the turn is away nobody else stages it, so no
-                            # older waiter takes the memory the tool was lent
-                            # and no row can hold a place ahead of the turn.
-                            # When the turn calls again, it asks first.
-                            lent = self.lend_state(resource, model)
-                            if lent == 'away':
-                                publish('unavailable', 'lent_to_tool')
-                                continue
+                            # A lent worker's returning turn asks first.
                             ahead = {'priority': 'high'} if lent == 'returning' else {}
                             try:
                                 owned = await source_call(lambda:initial.stage(model,
@@ -1155,7 +1160,10 @@ class ManagerCapacitySource:
                                 return
                         elif saved is not None and saved['state'] in ('queued','reserved'):
                             if journal.has_active_model(resource, model):
-                                handoff.begin()  # a dispatched load may still consume it
+                                # A dispatched call has not loaded yet and will
+                                # consume this row; nothing to release.
+                                publish('unknown', 'provider_execution_owns_capacity')
+                                continue
                             else:
                                 # Unused reservation (its demand ended or went
                                 # elsewhere): retire only that exact row after a

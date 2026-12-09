@@ -35,6 +35,7 @@ B = 'inkling-2-mini:26b-splash-dflash2-128k-b'
 VISION = VLM_MODELS['qwen2.5-vl']['default']
 POOL, ENGINE, VLM_MB, IMAGE_MB = 131072, 61440, 8192, 18432
 TOOLS = {'choices': [{'finish_reason': 'tool_calls'}]}
+FINAL = {'choices': [{'finish_reason': 'stop'}]}
 RANK = {'low': 0, 'normal': 1, 'high': 2}
 
 
@@ -668,6 +669,89 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.capacity.permitted('gpu'))
         self.assertEqual(self.dispatch()['execution']['id'], a2['id'])
         self.assertEqual((self.workers[A].stops(), self.workers[B].stops()), ([], []))
+
+    # -- re-review of PR 249 ----------------------------------------------------
+    async def peer_ends_and_a_cools(self):
+        """The peer's turn ends and A idles out: nothing holds or loads engine A."""
+        await self.finish(self.peer_call, FINAL)
+        self.journal.yield_by_keys('obelisk', ['a-turn'])
+        await self.refresh()
+        await self.settled()
+        await self.lifecycles[A].release_resident('keep_alive_expired')
+        await self.refresh()
+        await self.settled()
+        self.assertIsNone(self.lifecycles[A].resident)
+
+    async def dispatched_within(self, refreshes=4):
+        for _ in range(refreshes):
+            await self.refresh()
+            await self.settled()
+            item = self.dispatch() if self.runtime.capacity.permitted('gpu') else None
+            if item is not None:
+                return item
+        return None
+
+    async def a_new_turn_runs_on_a_beside_the_lent_b(self):
+        await self.peer_ends_and_a_cools()
+        self.assertEqual(self.journal.lent_turn(self.parent['id']), 'away')
+        fresh = self.turn('producer', 'n-turn')
+        call = self.journal.enqueue(fresh['id'], 'producer', 'n1', {'operation': 'chat'})
+        item = await self.dispatched_within()
+        self.assertIsNotNone(item, 'a new turn waits on a free engine A while the lent turn is away')
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (call['id'], A))
+        self.assertEqual(self.source.last_model['gpu', B]['reason'], 'lent_to_tool')
+        await self.lifecycles[A].acquire(item['grant'])
+        # The lent turn kept its place: when it calls again, B is its.
+        back = self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        item = await self.dispatched_within()
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (back['id'], B))
+
+    async def test_n2c_image_lend_a_new_turn_runs_on_the_cold_other_engine(self):
+        await self.lend_to_image()
+        self.release('image')
+        await self.a_new_turn_runs_on_a_beside_the_lent_b()
+
+    async def test_n2c_vision_lend_a_new_turn_runs_on_the_cold_other_engine(self):
+        await self.vision_child_ran({'answer': 'a hip roof'})
+        await self.a_new_turn_runs_on_a_beside_the_lent_b()
+
+    async def test_n2d_control_without_a_lend_a_new_turn_runs_on_a(self):
+        await self.engines_busy()
+        self.journal.yield_by_key('creative', 'b-turn', 'b1')  # parked on its tool, nothing lent
+        await self.peer_ends_and_a_cools()
+        self.assertIsNotNone(self.lifecycles[B].resident)
+        fresh = self.turn('producer', 'n-turn')
+        call = self.journal.enqueue(fresh['id'], 'producer', 'n1', {'operation': 'chat'})
+        item = await self.dispatched_within()
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (call['id'], A))
+
+    async def test_n4c_a_dispatched_load_keeps_its_row_without_a_device_handoff(self):
+        await self.lend_to_image()
+        self.journal.yield_by_keys('creative', ['b-turn'])  # the lent turn ends
+        waiter = self.turn('producer', 'q-turn', B)
+        waiting = self.journal.enqueue(waiter['id'], 'producer', 'q1', {'operation': 'chat'})
+        await self.refresh()
+        self.release('image')
+        await self.refresh()
+        await self.settled()
+        self.assertEqual(self.initial.snapshot(B)['state'], 'reserved')
+        item = self.dispatch()
+        self.assertEqual(item['execution']['id'], waiting['id'])
+        quiesces = self.count_quiesces()
+        before = self.handoff.task
+        await self.refresh()  # lands between dispatch and the worker's load
+        self.assertIs(self.handoff.task, before)  # no handoff began
+        self.assertEqual(self.source.last_model['gpu', B]['reason'], 'provider_execution_owns_capacity')
+        running = SimpleNamespace(item=item, lifecycle=self.lifecycles[B],
+                                  binding=await self.lifecycles[B].acquire(item['grant']))
+        self.assertEqual(self.initial.snapshot(B)['state'], 'handed_off')
+        await self.finish(running, TOOLS)
+        await self.finish(self.peer_call, TOOLS)
+        await self.refresh()
+        await self.settled()
+        self.assertEqual((self.handoff.snapshot()['phase'], quiesces), ('idle', []))
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertEqual((self.workers[A].stops(), len(self.workers[B].stops())), ([], 1))
 
     # -- (f) another owner's or another resource's child lends nothing ----------
     async def test_f_child_of_another_owner_or_resource_lends_nothing(self):
