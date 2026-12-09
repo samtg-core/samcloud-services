@@ -325,6 +325,14 @@ class Arbiter:
                 """).fetchall()
                 for row in dependencies:
                     self._inherit_worker(row['id'], row['offering'], row['worker'])
+                # Turns that ended before turn-end release existed still hold
+                # their worker (Obelisk, 9 Dec: queued explicit_yield and
+                # parallel_call_ended grants, all assigned). Release them once.
+                for row in self.db.execute("""SELECT * FROM grants WHERE state='queued'
+                        AND lifetime='work_session' AND worker_assigned=1 AND release_requested=0
+                        AND handoff_reason IN ('explicit_yield','idle_grace','parallel_call_ended')""").fetchall():
+                    if self._turn_over(row):
+                        self._release_worker(row['id'])
         from .inference_telemetry import install, notify
         install(self.db)
         self._telemetry_seq = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM metadata_events').fetchone()[0]
@@ -611,13 +619,37 @@ class Arbiter:
         calls of grants still assigned to worker A after their turn ended
         waited 20-27 min while worker B was free. grants.model is kept as the
         preference for the next call (_workers_for).
+
+        A grant opened on a worker's own name has no offering. On Obelisk
+        every live one predates worker groups (created before 7 Dec), among
+        them 8973b3c3 from the 10:53 case. One opened on the group's own name
+        joins the group here: that is what submit opens for that name today,
+        for any caller, and its public name and binding check are unchanged.
+        One opened on another member's name (the -b engine) joins only when
+        its owner resubmits with permission for the group (submit's
+        member_offering), because a caller permitted only that member keeps a
+        grant pinned to it on purpose, and the journal cannot see permissions.
         """
         if not (self.stint_policy and self.stint_policy.worker_groups):
             return
-        row = self.db.execute('SELECT offering,state,lifetime FROM grants WHERE id=?', (grant_id,)).fetchone()
-        if (row is not None and row['state'] == 'queued' and row['lifetime'] == 'work_session'
-                and row['offering'] in dict(self.stint_policy.worker_groups)):
+        groups = dict(self.stint_policy.worker_groups)
+        row = self.db.execute('SELECT * FROM grants WHERE id=?', (grant_id,)).fetchone()
+        if row is None or row['state'] != 'queued' or row['lifetime'] != 'work_session':
+            return
+        if row['offering'] in groups:
             self.db.execute('UPDATE grants SET worker_assigned=0 WHERE id=?', (grant_id,))
+        elif row['offering'] is None and row['requested_model'] is None and row['model'] in groups:
+            self.db.execute('UPDATE grants SET offering=model,worker_assigned=0 WHERE id=?', (grant_id,))
+
+    def _turn_over(self, row):
+        """A queued work-session grant whose turn has ended (it may still hold its worker)."""
+        if row['state'] != 'queued' or row['lifetime'] != 'work_session' or row['release_requested']:
+            return False
+        if row['handoff_reason'] == 'idle_grace':
+            return True
+        if row['handoff_reason'] == 'explicit_yield':
+            return not self._dependency_outstanding(row)
+        return row['handoff_reason'] == 'parallel_call_ended' and self._answered(row)
 
     def _dependency_outstanding(self, grant):
         """A call of this owner that yielded this grant (yield_grant_keys) has not ended."""
@@ -903,6 +935,19 @@ class Arbiter:
                     (old['id'],)).fetchone()
                 if (dict(attribution) if attribution else None) != runtime_binding:
                     raise Conflict('Grant runtime attribution changed')
+                groups = dict(self.stint_policy.worker_groups) if self.stint_policy else {}
+                joined = (member_offering if model in groups.get(member_offering, ())[1:]
+                          else model if model in groups else None)
+                if (joined and old['offering'] is None and old['requested_model'] is None
+                        and old['model'] == model and old['lifetime'] == 'work_session'):
+                    # A grant opened on a worker's own name before worker
+                    # groups joins the group as submit would open it today.
+                    # Within a turn it keeps its worker; between turns it is free.
+                    self.db.execute('UPDATE grants SET offering=?,requested_model=? WHERE id=?',
+                                    (joined, None if joined == model else model, old['id']))
+                    if self._turn_over(old):
+                        self.db.execute('UPDATE grants SET worker_assigned=0 WHERE id=?', (old['id'],))
+                    return dict(self._owned(old['id'], owner))
                 return dict(old)
             now = time.time()
             grant_id = uuid.uuid4().hex
