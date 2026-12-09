@@ -1,4 +1,4 @@
-## Parallel tool turns
+## 2026-12-05 — Parallel tool turns
 
 With capacity-based parallel admission, a completed chat that requests a tool
 retains its own lane through the tool return. Another model may run on an
