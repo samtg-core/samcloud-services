@@ -243,6 +243,15 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.execution(self.peer_call.item['execution']['id'], 'obelisk')['state'],
                          'running')
 
+    def count_quiesces(self):
+        """Record whole-device quiescence requests, which a per-worker step never makes."""
+        calls, original = [], self.runtime.quiesce
+        async def counting(**kw):
+            calls.append(kw)
+            return await original(**kw)
+        self.runtime.quiesce = counting
+        return calls
+
     def assert_lent_b(self):
         self.assertEqual(self.handoff.snapshot()['phase'], 'idle')
         self.assertEqual(len(self.workers[B].stops()), 1)
@@ -344,6 +353,27 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
         follow = await self.start(self.peer, 'a2')  # the peer's turn resumes on its warm worker
         self.assertEqual((follow.item['grant']['model'], len(self.workers[A].starts())), (A, 1))
 
+    async def test_b_an_older_waiter_does_not_get_the_lent_memory(self):
+        await self.engines_busy()
+        waiter = self.turn('producer', 'q-turn', B)  # waits on B before the tool asks
+        waiting = self.journal.enqueue(waiter['id'], 'producer', 'q1', {'operation': 'chat'})
+        await self.refresh()
+        self.journal.yield_by_key('creative', 'b-turn', 'b1')
+        self.image = self.service('image', IMAGE_MB)
+        await self.refresh()
+        await self.settled()
+        self.assert_lent_b()
+        self.assertEqual(self.image['status'], 'active')
+        staged = len(self.requests)
+        for _ in range(2):
+            await self.refresh()
+            await self.settled()
+        self.assertEqual(len(self.requests), staged)  # B is not staged for the waiter
+        self.assertEqual(self.source.last_model['gpu', B]['reason'], 'lent_to_tool')
+        self.assertIsNone(self.dispatch())
+        self.assertEqual(self.journal.execution(waiting['id'], 'producer')['state'], 'queued')
+        self.assert_peer_untouched()
+
     async def test_b_falls_back_when_the_parked_worker_does_not_suffice(self):
         await self.engines_busy()
         self.journal.yield_by_key('creative', 'b-turn', 'b1')
@@ -361,15 +391,21 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
         await self.lend_to_image()
         waiter = self.turn('producer', 'q-turn', B)
         waiting = self.journal.enqueue(waiter['id'], 'producer', 'q1', {'operation': 'chat'})
+        staged = len(self.requests)
         await self.refresh()
         self.assertIsNone(self.dispatch())  # the image holds B's memory
-        self.release('image')  # the job ends; B's reservation for the waiter is granted
+        self.release('image')  # the job ends; the memory is the parked turn's again
         await self.refresh()
-        self.assertEqual(self.source.permitted_model('gpu', B), True)
+        self.assertEqual(self.source.last_model['gpu', B]['reason'], 'lent_to_tool')
+        self.assertEqual(len(self.requests), staged)  # nobody stages the lent worker
         self.assertIsNone(self.dispatch())  # the parked turn keeps B
         self.assertEqual(self.journal.execution(waiting['id'], 'producer')['state'], 'queued')
-        back = await self.start(self.parent, 'b2')
-        self.assertEqual(back.item['grant']['model'], B)
+        self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        await self.refresh()
+        self.assertEqual((self.requests[-1]['model'], self.requests[-1]['priority']), (B, 'high'))
+        item = self.dispatch()
+        self.assertEqual((item['grant']['id'], item['grant']['model']), (self.parent['id'], B))
+        await self.lifecycles[B].acquire(item['grant'])
         self.assertEqual(self.journal.get(self.parent['id'], 'creative')['handoff_reason'], 'external_return')
         self.assertEqual(len(self.workers[B].starts()), 2)
         self.assertEqual(self.journal.execution(waiting['id'], 'producer')['state'], 'queued')
@@ -471,6 +507,167 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
     async def test_e_failed_vision_call_returns_and_the_turn_reloads_its_worker(self):
         await self.vision_child_ran({'kind': 'error', 'status': 500}, failed=True)
         await self.returning_turn_reloads_b()
+
+    async def test_e_dying_vision_process_settles_only_its_own_lease(self):
+        await self.vision_child_ran({'kind': 'error', 'status': 502}, failed=True)
+        self.manager.models[VISION].vlm_process = SimpleNamespace(poll=lambda: 1)  # mlx-vlm died
+        quiesces = self.count_quiesces()
+        await self.refresh()
+        self.assertIsNotNone(self.handoff.task)
+        await self.settled()
+        self.assertEqual((self.handoff.snapshot()['phase'], quiesces), ('idle', []))
+        self.assertEqual(self.unloads, [VISION])
+        self.assertEqual(self.status(self.vlm_lease), 'released')
+        self.assert_peer_untouched()
+        back = self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        await self.refresh()
+        item = self.dispatch()
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (back['id'], B))
+        self.assert_peer_untouched()
+
+    # -- review of PR 249 -------------------------------------------------------
+    async def test_r1_a_child_still_blocked_after_the_lend_does_not_stop_the_peer(self):
+        await self.engines_busy()
+        await self.finish(self.peer_call, TOOLS)  # A idle-resident; its turn holds it
+        await self.refresh()
+        child = self.journal.submit('creative', 'vision-1', 'gpu', VISION, lifetime='execution')
+        self.journal.enqueue(child['id'], 'creative', 'v1', {'operation': 'chat'},
+                             yield_grant_keys=('b-turn',))
+        self.dispatch()
+        await self.refresh()
+        self.assertIsNotNone(self.handoff.task)
+        self.os_mb = 65000  # the host is still short for vision once B is gone
+        await self.settled()
+        for lifecycle in self.lifecycles.values():
+            if lifecycle.release_task is not None:
+                await lifecycle.release_task
+        self.assertEqual(self.handoff.lent, {B: self.parent['id']})
+        self.assertEqual(len(self.workers[B].stops()), 1)
+        self.assertEqual(self.workers[A].stops(), [])
+        self.assertIsNotNone(self.lifecycles[A].resident)
+
+    async def test_r2_a_waiter_during_the_lend_cannot_take_the_returning_turns_place(self):
+        await self.lend_to_image()
+        tsplat = self.service('tsplat', POOL - ENGINE - IMAGE_MB + 1)
+        waiter = self.turn('producer', 'q-turn', B)
+        self.journal.enqueue(waiter['id'], 'producer', 'q1', {'operation': 'chat'})
+        staged = len(self.requests)
+        await self.refresh()
+        self.assertEqual(len(self.requests), staged)  # no normal-priority row for B
+        back = self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        await self.refresh()
+        self.assertEqual((self.requests[-1]['model'], self.requests[-1]['priority']), (B, 'high'))
+        self.release('image')
+        self.assertEqual((self.status(self.queue_id(B)), tsplat['status']), ('active', 'queued'))
+        await self.refresh()
+        item = self.dispatch()
+        self.assertEqual((item['execution']['id'], item['grant']['model']), (back['id'], B))
+
+    async def test_r3_no_cold_vision_beside_a_cold_loading_engine(self):
+        self.os_mb = 1000
+        await self.lend_to_image()
+        await self.finish(self.peer_call, TOOLS)
+        self.release('image')
+        back = self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        child = self.journal.submit('obelisk', 'vision-q', 'gpu', VISION, lifetime='execution')
+        self.journal.enqueue(child['id'], 'obelisk', 'vq', {'operation': 'chat'},
+                             yield_grant_keys=('a-turn',))
+        await self.refresh()
+        await self.settled()
+        first = self.dispatch()
+        self.assertEqual((first['execution']['id'], first['grant']['model']), (back['id'], B))
+        self.assertIsNone(self.dispatch())  # B's cold load is not in the reading vision fit
+
+    async def test_r4_a_turn_that_called_again_does_not_lend(self):
+        await self.engines_busy()
+        self.journal.yield_by_key('creative', 'b-turn', 'b1')
+        self.image = self.service('image', IMAGE_MB)
+        back = self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        self.assertEqual(self.journal.tool_lenders('gpu'), [])
+        await self.refresh()
+        await self.settled()
+        self.assertEqual((self.workers[B].stops(), getattr(self.handoff, 'lent', {})), ([], {}))
+        self.assertEqual(self.image['status'], 'queued')
+        self.assertEqual(self.journal.execution(back['id'], 'creative')['state'], 'queued')
+        self.assertIsNotNone(self.lifecycles[B].resident)
+
+    async def test_r5_a_turn_that_leaves_after_staging_its_return_wedges_nothing(self):
+        await self.lend_to_image()
+        self.journal.enqueue(self.parent['id'], 'creative', 'b2', {'operation': 'chat'})
+        await self.refresh()
+        self.assertEqual((self.requests[-1]['priority'], self.initial.snapshot(B)['state']), ('high', 'queued'))
+        self.journal.request_release(self.parent['id'], 'creative')
+        quiesces = self.count_quiesces()
+        for _ in range(2):
+            await self.refresh()
+            await self.settled()
+        self.assertEqual((self.handoff.snapshot()['phase'], quiesces), ('idle', []))
+        self.assertEqual(self.initial.snapshot(B)['state'], 'retired')  # the unused row, exactly
+        self.assert_peer_untouched()
+        await self.finish(self.peer_call, TOOLS)
+        a2 = self.journal.enqueue(self.peer['id'], 'obelisk', 'a2', {'operation': 'chat'})
+        self.release('image')
+        await self.refresh()
+        await self.settled()
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertEqual(self.dispatch()['execution']['id'], a2['id'])
+
+    async def test_r6_an_older_waiter_and_a_vision_child_leave_no_unused_row(self):
+        self.os_mb = 1000
+        await self.engines_busy()
+        waiter = self.turn('producer', 'w-turn')
+        waiting = self.journal.enqueue(waiter['id'], 'producer', 'w1', {'operation': 'chat'})
+        await self.refresh()
+        await self.settled()
+        self.assertIsNone(self.dispatch())
+        child = self.journal.submit('creative', 'vision-1', 'gpu', VISION, lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'creative', 'v1', {'operation': 'chat'},
+                                    yield_grant_keys=('b-turn',))
+        self.assertIsNone(self.dispatch())
+        await self.refresh()
+        await self.settled()
+        self.assert_lent_b()
+        staged = [r['model'] for r in self.requests]
+        self.assertEqual(self.source.last_model['gpu', B]['reason'], 'lent_to_tool')
+        self.assertEqual(self.dispatch()['execution']['id'], call['id'])
+        self.assertIsNone(self.dispatch())  # the waiter does not get B's memory
+        lease = self.initial.reserve(VISION, resource='gpu', service_id='model-service',
+                                     memory_mb=VLM_MB, ttl_seconds=LEASE_TTL)
+        self.manager.models[VISION] = SimpleNamespace(
+            name=VISION, lease_id=lease, memory_mb=VLM_MB, in_flight=1, managed=True,
+            vlm_process=SimpleNamespace(poll=lambda: None), last_used=time.time())
+        await self.finish(self.peer_call, TOOLS)
+        a2 = self.journal.enqueue(self.peer['id'], 'obelisk', 'a2', {'operation': 'chat'})
+        await self.refresh()
+        await self.settled()
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertEqual(self.dispatch()['execution']['id'], a2['id'])
+        self.manager.models[VISION].in_flight = 0
+        self.journal.finish(call['id'], {'answer': 'x'})
+        for _ in range(2):
+            await self.refresh()
+            await self.settled()
+        self.assertEqual(self.handoff.snapshot()['phase'], 'idle')
+        self.assertEqual([r['model'] for r in self.requests], staged)  # still nothing staged for B
+        self.assertEqual(self.journal.execution(waiting['id'], 'producer')['state'], 'queued')
+        self.assertEqual(self.workers[A].stops(), [])
+
+    async def test_m1_an_unused_vision_reservation_is_retired_without_stopping_engines(self):
+        await self.engines_busy()
+        other = self.journal.submit('producer', 'vision-w', 'gpu', VISION, lifetime='execution')
+        self.journal.enqueue(other['id'], 'producer', 'w1', {'operation': 'chat'})
+        await self.refresh()
+        await self.settled()
+        self.assertEqual(self.initial.snapshot(VISION)['state'], 'reserved')
+        self.journal.request_release(other['id'], 'producer')  # its demand goes away
+        await self.finish(self.peer_call, TOOLS)
+        a2 = self.journal.enqueue(self.peer['id'], 'obelisk', 'a2', {'operation': 'chat'})
+        await self.refresh()
+        await self.settled()
+        self.assertEqual(self.initial.snapshot(VISION)['state'], 'retired')
+        self.assertTrue(self.runtime.capacity.permitted('gpu'))
+        self.assertEqual(self.dispatch()['execution']['id'], a2['id'])
+        self.assertEqual((self.workers[A].stops(), self.workers[B].stops()), ([], []))
 
     # -- (f) another owner's or another resource's child lends nothing ----------
     async def test_f_child_of_another_owner_or_resource_lends_nothing(self):

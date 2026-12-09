@@ -762,15 +762,18 @@ class Arbiter:
         """(worker, grant) of turns parked on their own external job, in queue order (rule 3b).
 
         A turn whose lifecycle yield came between tool calls (external_wait)
-        and has no call running. It may lend its own worker, and only that
-        worker, to the queued service lease its tool waits on.
+        and has no call running or queued. It may lend its own worker, and
+        only that worker, to the queued service lease its tool waits on. A
+        granted turn's next call leaves external_wait in place, so a queued
+        call is checked directly: that turn is back and needs its worker.
         """
         required(resource)
         cutoff = self._parked_cutoff()
         return [(row['model'], row['id']) for row in self.db.execute(
-            """SELECT model,id FROM grants WHERE resource=? AND release_requested=0
+            """SELECT model,id FROM grants g WHERE resource=? AND release_requested=0
                AND lifetime='work_session' AND worker_assigned=1
                AND handoff_reason='external_wait' AND active_execution IS NULL
+               AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
                AND (state='queued' OR (state='granted' AND yield_requested=0))
                AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))
                ORDER BY queue_order""", (resource, cutoff, cutoff))]
@@ -792,6 +795,7 @@ class Arbiter:
                  AND c.state='queued' AND c.lifetime='execution' AND c.release_requested=0
                  AND p.state='queued' AND p.handoff_reason='dependency_wait'
                  AND p.release_requested=0 AND p.worker_assigned=1
+                 AND NOT EXISTS (SELECT 1 FROM executions q WHERE q.grant_id=p.id AND q.state='queued')
                  AND p.owner=c.owner AND p.resource=c.resource AND c.model!=p.model
                ORDER BY p.queue_order""", (resource,))]
 

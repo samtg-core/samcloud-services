@@ -94,14 +94,17 @@ class ResourceHandoff:
         Repeated hints coalesce, including hints while a handoff is uncertain.
 
         lend: {'models': (...), 'contender': str, 'grant': id or None} frees
-        only those idle models (rule 3b) instead of the whole device. Only an
-        idle handoff can lend; anything else reconciles the whole device.
+        only those idle models (rule 3b) instead of the whole device.
+        {'retire': (...)} retires only those models' unused staged
+        reservations. Only an idle handoff can lend; anything else
+        reconciles the whole device.
         """
         if self.task is not None and not self.task.done():
             return self.task
         if getattr(self.runtime, '_external_quiesce', False):
             raise RuntimeError('Physical handoff is paused by service quiescence')
-        if lend is not None and (self.snapshot()['phase'] != 'idle' or not lend.get('models')):
+        if lend is not None and (self.snapshot()['phase'] != 'idle'
+                                 or not (lend.get('models') or lend.get('retire'))):
             lend = None
         self._pause()
         self.task = asyncio.create_task(self._run() if lend is None else self._lend(lend))
@@ -346,10 +349,13 @@ class ResourceHandoff:
             raise Conflict('physical release unconfirmed')
 
     def _lendable(self, lend):
-        """Synchronous recheck: every model to free is idle and owns only its exact lease."""
+        """Synchronous recheck after dispatch paused; any change declines the lend."""
         journal = self.runtime.queue.supervisor.journal
         natives = self._native_map()
-        for model in lend['models']:
+        grant = lend.get('grant')
+        if grant is not None and journal.lent_turn(grant) != 'away':
+            return False  # the turn called again, ended or runs: its worker stays
+        for model in lend.get('models', ()):
             if self.runtime.settings.models.get(model) != self.resource:
                 return False
             if journal.has_active_model(self.resource, model):
@@ -362,6 +368,16 @@ class ResourceHandoff:
             mm = self.runtime.manager.models.get(model)
             if mm is None or getattr(mm, 'in_flight', 0) or not getattr(mm, 'managed', False):
                 return False
+        pending = set(journal.pending_models(self.resource)) if lend.get('retire') else ()
+        for model in lend.get('retire', ()):
+            lifecycle = natives.get(model)
+            saved = self.initial.snapshot(model)
+            if (self.runtime.settings.models.get(model) != self.resource or model in pending
+                    or journal.has_active_model(self.resource, model)
+                    or model in self.runtime.manager.models
+                    or (lifecycle is not None and (lifecycle.active or lifecycle.resident is not None))
+                    or saved is None or saved['state'] not in ('queued', 'reserved')):
+                return False
         return True
 
     async def _lend(self, lend):
@@ -371,27 +387,31 @@ class ResourceHandoff:
         dispatch waits while the lent worker stops. Each native worker ends
         through its own stop -> absence -> exact reservation reconciliation;
         a managed model through the same exact unload and release as _run.
-        Anything unconfirmed leaves the handoff uncertain, as _run does.
+        A 'retire' entry releases only a staged reservation nothing will use,
+        after a fresh absence read. Anything unconfirmed leaves the handoff
+        uncertain, as _run does.
         """
         manager = self.runtime.manager
         try:
-            self._save('lending', contender=lend['contender'], allocations=[])
+            self._save('lending', contender=lend.get('contender'), allocations=[])
             source = getattr(self.runtime, 'capacity_source', None)
             if source is not None:
                 await source.drain()
             if not self._lendable(lend):
-                # Work reached the worker before dispatch paused: no lend.
-                return self._finish()
+                # Work reached the model before dispatch paused: no lend.
+                result = self._finish()
+                self._observe()
+                return result
             natives = self._native_map()
             # Exact pointers, taken before any await can change inventory.
             leases = {model: manager.models[model].lease_id
-                      for model in lend['models'] if model not in natives}
+                      for model in lend.get('models', ()) if model not in natives}
             rows = None
-            for model in lend['models']:
+            for model in lend.get('models', ()):
                 lifecycle = natives.get(model)
                 if lifecycle is not None:
                     log.info('Lending native worker resource=%s model=%s to=%s',
-                             self.resource, model, lend['contender'])
+                             self.resource, model, lend.get('contender'))
                     await lifecycle.release_resident('resource_lend')
                     if lifecycle.active or lifecycle.resident is not None:
                         raise Conflict('native worker still owns the resource')
@@ -399,11 +419,17 @@ class ResourceHandoff:
                 if rows is None:
                     rows = await source_call(lambda:manager.sc.list_leases(
                         resource_id=self.resource, service_id=self.initial.service))
-                log.info('Unloading idle model for a returning worker resource=%s model=%s for=%s',
-                         self.resource, model, lend['contender'])
+                log.info('Unloading idle model resource=%s model=%s for=%s',
+                         self.resource, model, lend.get('contender'))
                 await self._settle(self._allocation(rows, model, leases[model]))
+            for model in lend.get('retire', ()):
+                log.info('Retiring unused reservation resource=%s model=%s', self.resource, model)
+                result = await source_call(lambda:self.initial.reconcile_absent(
+                    model, confirm_absent=self._absent))
+                if result.get('state') != 'retired':
+                    raise Conflict('unused reservation retirement unconfirmed')
             if lend.get('grant') is not None:
-                for model in lend['models']:
+                for model in lend.get('models', ()):
                     self.lent[model] = lend['grant']
             result = self._finish()
             self._observe()
@@ -422,7 +448,12 @@ class ResourceHandoff:
             return
         async def observe():
             await source.refresh(await source_call(manager._collect_stats))
+        def observed(task):
+            if not task.cancelled() and task.exception() is not None:
+                log.warning('Observation after lend incomplete resource=%s: %s',
+                            self.resource, type(task.exception()).__name__)
         self.followup = asyncio.create_task(observe())
+        self.followup.add_done_callback(observed)
 
     def _finish(self):
         self._save('idle', allocations=[])

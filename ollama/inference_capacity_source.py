@@ -313,6 +313,12 @@ class ManagerCapacitySource:
                 if lend is not None:
                     handoff.begin(lend=lend)
                     return
+            # A child whose parent already lent its worker has had its turn's
+            # share; it must not stop a worker another turn holds.
+            lent = getattr(handoff, 'lent', None)
+            if lent:
+                blocked -= {child for child, worker, grant in journal.dependency_lenders(resource)
+                            if lent.get(worker) == grant}
         for model, lifecycle in residents:
             if blocked - {model}:
                 lifecycle.request_release('capacity_for_other_model')
@@ -398,10 +404,6 @@ class ManagerCapacitySource:
             return None
         initial = getattr(self.runtime.manager, 'initial_reservations', None)
         journal = self.runtime.queue.supervisor.journal
-        queued = [row for row in registry['leases'] if row.get('status') == 'queued']
-        queue = registry.get('queue') if isinstance(registry.get('queue'), list) else []
-        head = next((row.get('lease_id') for row in queue
-                     if isinstance(row, dict) and row.get('position') == 1), None)
         for child, worker, grant in journal.dependency_lenders(resource):
             if child not in blocked or initial is None:
                 continue
@@ -411,9 +413,7 @@ class ManagerCapacitySource:
             if intent['state'] == 'reserved':
                 shortfall = 0  # granted; the host's memory is what is short
             elif intent['state'] == 'queued':
-                first = (head == intent['lease_id'] if head is not None else
-                         len(queued) == 1 and queued[0].get('id') == intent['lease_id'])
-                if not first:
+                if not self._registry_first(registry, intent['lease_id']):
                     continue  # memory freed now would go to whoever is first
                 shortfall = intent['memory_mb'] - available
             else:
@@ -422,21 +422,40 @@ class ManagerCapacitySource:
                 return {'models': (worker,), 'contender': child, 'grant': grant}
         return None
 
-    def returning_lend(self, resource, model):
-        """Whether `model` is a lent worker whose turn has a call queued for it again."""
+    def lend_state(self, resource, model):
+        """'away' while `model` is lent and its turn is parked, 'returning' once
+        that turn has a call queued for it again, None when no lend is live."""
         handoff = getattr(self.runtime, 'shared_resource', None)
         lent = getattr(handoff, 'lent', None)
         if not lent or model not in lent or self.runtime.settings.models.get(model) != resource:
-            return False
+            return None
         journal = self.runtime.queue.supervisor.journal
         native = self.native_lifecycle(model)
         state = journal.lent_turn(lent[model])
         if state is None or native is None or native.active or native.resident is not None:
             lent.pop(model, None)  # the lend is over: the turn ended, or its worker is back
-            return False
-        return state == 'returning'
+            return None
+        return state
 
-    def return_lend(self, resource):
+    def returning_lend(self, resource, model):
+        """Whether `model` is a lent worker whose turn has a call queued for it again."""
+        return self.lend_state(resource, model) == 'returning'
+
+    @staticmethod
+    def _registry_first(registry, lease_id):
+        """Whether `lease_id` is first in the registry queue (or its sole waiter)."""
+        if not isinstance(registry, dict) or not isinstance(registry.get('leases'), list):
+            return False
+        queue = registry.get('queue') if isinstance(registry.get('queue'), list) else []
+        head = next((row.get('lease_id') for row in queue
+                     if isinstance(row, dict) and row.get('position') == 1), None)
+        if head is not None:
+            return head == lease_id
+        queued = [row for row in registry['leases']
+                  if isinstance(row, dict) and row.get('status') == 'queued']
+        return len(queued) == 1 and queued[0].get('id') == lease_id
+
+    def return_lend(self, resource, physical=None):
         """An idle managed VLM the lent worker's return cannot fit beside gives way first.
 
         The returning turn reloads its worker before any other waiter (its
@@ -461,12 +480,19 @@ class ManagerCapacitySource:
                     or verdict.get('reason') not in ('physical_capacity', 'registry_queued')):
                 continue
             intent = initial.snapshot(worker)
+            if (intent is None or not intent.get('lease_id') or type(intent.get('memory_mb')) is not int
+                    or intent.get('state') not in ('queued', 'reserved')):
+                continue
+            queued = intent['state'] == 'queued'
+            if queued and not self._registry_first(registry, intent['lease_id']):
+                continue  # memory freed now would go to whoever is first
+            free = physical.get('memory_available_mb') if isinstance(physical, dict) else None
             for model, mm in self.runtime.manager.models.items():
                 if (model not in vision or self.runtime.settings.models.get(model) != resource
                         or not getattr(mm, 'managed', False) or getattr(mm, 'in_flight', 0)
                         or journal.has_active_model(resource, model)):
                     continue
-                if intent is not None and intent.get('state') == 'queued':
+                if queued:
                     # Registry-short: the model's exact lease must cover the rest.
                     available = self._registry_room(registry)
                     rows = [row for row in (registry or {}).get('leases', [])
@@ -475,6 +501,9 @@ class ManagerCapacitySource:
                     if (available is None or len(rows) != 1 or type(rows[0].get('memory_mb')) is not int
                             or intent['memory_mb'] > available + rows[0]['memory_mb']):
                         continue
+                elif (type(free) is not int or type(getattr(mm, 'memory_mb', None)) is not int
+                        or not capacity.fits(intent['memory_mb'], free + mm.memory_mb)):
+                    continue  # granted but host-short: its memory must cover the rest
                 return {'models': (model,), 'contender': worker, 'grant': None}
         return None
 
@@ -618,19 +647,24 @@ class ManagerCapacitySource:
         if not held or not observed or held[1] <= time.time():
             return False
         if observed[1] is None:
-            return self._cold_dependency_beside(resource, other, held)
+            return self._cold_dependency_beside(resource, native, other, held)
         if not observed[2] or held[0] == observed[2]:
             return False
         return self.permitted_model(resource, other) is True
 
-    def _cold_dependency_beside(self, resource, model, held):
+    def _cold_dependency_beside(self, resource, native, model, held):
         """A cold vision child of a parked turn loads on its own granted reservation.
 
         Rule 3b: the turn lent its worker (or there was room), so the child's
         exact staged reservation is granted and the cold fit read the host
         fresh. Only a queued dependency call qualifies; any other cold model
-        still waits for the stricter pair rule.
+        still waits for the stricter pair rule. The native must already be
+        loaded (running or resident): a staged cold native is not in the
+        memory reading either fit was checked against.
         """
+        if self.last_model.get((resource, native), {}).get('reason') not in (
+                'native_worker_active', 'native_worker_resident'):
+            return False
         claim = self.observed_cold_reservations.get((resource, model))
         if (claim is None or claim[1] <= time.time() or claim[0] == held[0]
                 or model not in self.runtime.queue.supervisor.journal.dependency_models(resource)):
@@ -904,7 +938,15 @@ class ManagerCapacitySource:
                         if self.paused or epoch != self.epoch:
                             return
                         if ended is not None:
-                            handoff.begin()
+                            journal = self.runtime.queue.supervisor.journal
+                            if (not getattr(mm, 'in_flight', 0) and self.turn_hold(resource)
+                                    and not journal.has_active_model(resource, model)):
+                                # A turn holds the device: settle only the dead
+                                # vision model's exact lease, not the engines.
+                                handoff.begin(lend={'models': (model,), 'contender': None,
+                                                    'grant': None})
+                            else:
+                                handoff.begin()
                             return
                 if any(value is False for value in boundaries):
                     # Still run the existing foreign-queue handoff above: a
@@ -1049,11 +1091,16 @@ class ManagerCapacitySource:
                             # the host reads now: the queue is first come, first
                             # served for every consumer, and a place in line holds
                             # no bytes. The physical check below gates the load.
-                            # A lent worker reloading for its returning turn
-                            # asks first: no foreign waiter that queued while
-                            # it was lent may pass it (rule 3b).
-                            ahead = ({'priority': 'high'} if self.returning_lend(resource, model)
-                                     else {})
+                            # Rule 3b: a lent worker belongs to its turn. While
+                            # the turn is away nobody else stages it, so no
+                            # older waiter takes the memory the tool was lent
+                            # and no row can hold a place ahead of the turn.
+                            # When the turn calls again, it asks first.
+                            lent = self.lend_state(resource, model)
+                            if lent == 'away':
+                                publish('unavailable', 'lent_to_tool')
+                                continue
+                            ahead = {'priority': 'high'} if lent == 'returning' else {}
                             try:
                                 owned = await source_call(lambda:initial.stage(model,
                                     resource=resource, service_id=initial.service,
@@ -1107,7 +1154,14 @@ class ManagerCapacitySource:
                             if self.paused or epoch != self.epoch:
                                 return
                         elif saved is not None and saved['state'] in ('queued','reserved'):
-                            handoff.begin()  # unused metadata reservation; no idle default lease
+                            if journal.has_active_model(resource, model):
+                                handoff.begin()  # a dispatched load may still consume it
+                            else:
+                                # Unused reservation (its demand ended or went
+                                # elsewhere): retire only that exact row after a
+                                # fresh absence read. Running calls continue.
+                                handoff.begin(lend={'retire': (model,), 'contender': None,
+                                                    'grant': None})
                             return
                     verdict = cold_capacity(resource,required,
                         physical=physical, registry=registry, work_permitted=True,
@@ -1252,7 +1306,7 @@ class ManagerCapacitySource:
                             and not getattr(self.runtime, '_external_quiesce', False)
                             and (handoff.task is None or handoff.task.done())
                             and handoff.snapshot()['phase'] == 'idle'):
-                        lend = self.return_lend(resource)
+                        lend = self.return_lend(resource, physical)
                     if lend is not None:
                         handoff.begin(lend=lend)
                         return
