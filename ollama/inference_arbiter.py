@@ -555,11 +555,23 @@ class Arbiter:
         return (time.time() if now is None else now) - grace
 
     def _parked_workers(self, resource, excluding=''):
+        # On a capacity-parallel host, a turn whose dependency is running on
+        # another model (a vision tool) holds its own worker for the tool's
+        # duration, like a turn on its own job: tool waits still hold. A
+        # same-worker child occupies that worker itself; a child still waiting
+        # for capacity holds nothing.
         cutoff = self._parked_cutoff()
-        return self.db.execute("""SELECT queue_order,model FROM grants WHERE resource=? AND id!=?
-            AND state='queued' AND handoff_reason='external_wait' AND release_requested=0
-            AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))
-            ORDER BY queue_order""", (resource, excluding, cutoff, cutoff)).fetchall()
+        held = bool(self.stint_policy and self.stint_policy.capacity_parallel)
+        return self.db.execute("""SELECT queue_order,model FROM grants g WHERE resource=? AND id!=?
+            AND state='queued' AND release_requested=0 AND (
+                (handoff_reason='external_wait'
+                 AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?)))
+                OR (? AND handoff_reason='dependency_wait' AND EXISTS (
+                    SELECT 1 FROM dependency_continuations h
+                    JOIN executions e ON e.id=h.execution_id JOIN grants c ON c.id=e.grant_id
+                    WHERE h.parent_grant_id=g.id AND h.phase='active' AND c.model!=g.model
+                    AND c.active_execution IS NOT NULL)))
+            ORDER BY queue_order""", (resource, excluding, cutoff, cutoff, held)).fetchall()
 
     def _parked_place(self, resource, excluding=''):
         workers = self._parked_workers(resource, excluding)
@@ -762,11 +774,13 @@ class Arbiter:
         if peers and not (self.stint_policy and self.stint_policy.capacity_parallel):
             self._close_parent_continuations(parent['id'])
             return
-        # Return a released same-worker dependency's slot before an unrelated
-        # turn can borrow it. Its parent's next POST still needs admission.
+        # Return a released dependency's slot before an unrelated turn can
+        # borrow it, whether the child ran on the parent's worker or on another
+        # model while the parent's worker was held for it. The parent's next
+        # POST still needs admission.
         slot = parent['parallel_slot']
         state = 'queued' if peers else 'granted'
-        if (peers and link['child_state'] == 'released' and link['child_worker'] == parent['model']
+        if (peers and link['child_state'] == 'released'
                 and all(peer['state'] == 'granted' and peer['model'] != parent['model']
                         and (link['child_slot'] or peer['parallel_slot']) for peer in peers)):
             state, slot = 'granted', link['child_slot']
@@ -1122,8 +1136,10 @@ class Arbiter:
         if not all(executions):
             return None
         placeholders = ','.join('?' for _ in executions)
-        # An active execution-scoped child can use its parked parent's offering
-        # and FIFO position. A different offering still requires a handoff.
+        # An active execution-scoped child takes its parked parent's place and
+        # FIFO position, on its parent's offering or another model (a vision
+        # tool). It replaces the parent, so the pair is still two owners; the
+        # capacity source's pair permission decides whether both can run.
         rows = self.db.execute(f"""SELECT json_extract(e.request, '$.operation') AS operation
             FROM executions e JOIN grants g ON g.id=e.grant_id
             WHERE (e.id IN ({placeholders}) OR (e.grant_id=? AND e.state='queued'))
@@ -1131,7 +1147,7 @@ class Arbiter:
                 SELECT 1 FROM dependency_continuations h LEFT JOIN grants p ON p.id=h.parent_grant_id
                 WHERE h.execution_id=e.id AND h.phase!='closed' AND NOT (
                     ? AND h.phase='active' AND g.lifetime='execution' AND p.state IS 'queued'
-                    AND p.handoff_reason IS 'dependency_wait' AND p.model=g.model
+                    AND p.handoff_reason IS 'dependency_wait'
                     AND p.resource=g.resource AND p.owner=g.owner
                     AND g.queue_order=h.parent_queue_order))""",
             (*executions, head['id'], policy.capacity_parallel)).fetchall()
