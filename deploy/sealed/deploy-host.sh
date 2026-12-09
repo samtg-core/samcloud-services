@@ -5,7 +5,9 @@
 #   deploy/sealed/deploy-host.sh <host> <commit> --restart  # ...then switch and restart
 #
 # Run from a working checkout that has <commit> (and the host's live commit).
-# <host> names deploy/hosts/<host>/host.env; the JSON files listed in its
+# <host> names deploy/hosts/<host>/host.env. The host directory is read from
+# <commit> itself, not from the working tree, so the configs staged are the
+# ones that commit carries whatever is checked out. The JSON files listed in its
 # CONFIGS replace the same-named pinned files of the live composition, so a
 # config change is a reviewed commit to deploy/hosts/<host>/, never an edit on
 # the host.
@@ -25,11 +27,18 @@ set -euo pipefail
 host=${1:?host} commit=${2:?commit} mode=${3:-}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cfgdir="$repo/deploy/hosts/$host"
-# shellcheck disable=SC1091
-. "$cfgdir/host.env"
 commit=$(git -C "$repo" rev-parse --verify "$commit^{commit}")
 short=${commit:0:7}
+# The host's directory as <commit> has it: a checkout of another commit, or
+# uncommitted edits, must not change what is staged (a 1997f6c stage from a
+# 155d00e checkout came out with 155d00e's configs, task 1926).
+cfgroot=$(mktemp -d -t "deploy-$host")
+trap 'rm -rf "$cfgroot"' EXIT
+git -C "$repo" archive "$commit" "deploy/hosts/$host" | tar -x -C "$cfgroot" || {
+  echo "deploy: $short has no deploy/hosts/$host" >&2; exit 3; }
+cfgdir="$cfgroot/deploy/hosts/$host"
+# shellcheck disable=SC1091
+. "$cfgdir/host.env"
 
 remote() { ssh samcloud "$DEVICE -- bash -lc '$1'" < /dev/null 2>&1 | tr -d '\r' | grep -v -E '^Connecting|closed\.$' || true; }
 ship() {  # ship <local file> <remote path>, in argument-sized base64 chunks (no stdin over the mesh)
@@ -94,6 +103,9 @@ ship "$here/preflight-startup.py" "$work/preflight-startup.py"
 preflight=$(remote "cd /tmp && $python -I -B $work/preflight-startup.py $new_src $new_dir 2>&1 | tail -1")
 grep -q '^preflight-startup ok' <<<"$preflight" || { echo "deploy: startup preflight failed: $preflight" >&2; exit 7; }
 echo "deploy: $preflight"
+# Shipped while staging, so a staged composition can be switched by hand
+# (an idle-gated switch) without a second run of this script.
+ship "$here/restart-held.sh" "$work/restart-held.sh"
 
 [[ $mode == --restart ]] || { echo "deploy: staged only; rerun with --restart to switch"; exit 0; }
 
@@ -103,7 +115,6 @@ echo "deploy: ROLLBACK: ssh samcloud \"$DEVICE -- bash -lc 'cp -p $backup $RUN_S
 # Hold the job, stop the old gateway and any native worker it leaves behind,
 # then switch (restart-held.sh; ticket 1251). The new gateway never starts
 # beside an orphan of the old one.
-ship "$here/restart-held.sh" "$work/restart-held.sh"
 remote "bash $work/restart-held.sh $RUN_SCRIPT $backup $live_dir $new_dir"
 for _ in $(seq 1 60); do
   loaded=$(curl -s -m 5 -H @"$HOME/.samcloud/token.hdr" "$URL/status" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("loaded_commit",""))' 2>/dev/null || true)

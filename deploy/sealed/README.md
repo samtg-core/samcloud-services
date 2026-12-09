@@ -38,6 +38,10 @@ Each `<host>` has a directory, `deploy/hosts/<host>/`, which holds:
 A pinned file that `CONFIGS` does not list is carried over from the live
 composition unchanged.
 
+The host directory, `host.env` included, is read from `<commit>` itself
+(`git archive`), not from the working tree. What is staged is what that commit
+carries, whichever commit is checked out and whatever is uncommitted.
+
 Staging changes nothing that is live. In order, it:
 
 1. reads the live composition and its commit from the run script's `exec` line
@@ -53,7 +57,11 @@ Staging changes nothing that is live. In order, it:
    `POLICY` and re-pins every hash;
 5. runs the launcher's own `--inspect`. That builds the full composition from
    the new code without reading a credential or opening a listener. The run
-   stops if `--inspect` does not report the new commit.
+   stops if `--inspect` does not report the new commit;
+6. runs the queue's startup preflight against the new composition;
+7. ships `restart-held.sh` into `sealed-deploy-<short>-<config hash>/`, so a
+   staged composition can also be switched by hand, for example once the host
+   is idle: `bash <that dir>/restart-held.sh <run script> <backup> <live dir> <new dir>`.
 
 `--restart` first prints the rollback command. It then runs
 `restart-held.sh` on the host, which:
