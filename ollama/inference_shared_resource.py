@@ -55,6 +55,11 @@ class ResourceHandoff:
             resource TEXT PRIMARY KEY, phase TEXT NOT NULL, contender TEXT,
             allocations TEXT NOT NULL, updated REAL NOT NULL)''')
         self.task = None
+        self.followup = None
+        # Rule 3b: worker -> grant of the turn that lent it to its own tool.
+        # Advisory scheduling memory only (registry priority, giving way on
+        # return); losing it on restart costs that preference, not a lease.
+        self.lent = {}
         if self.snapshot()['phase'] != 'idle':
             self._pause()  # restart cannot resurrect stale dispatch permission
 
@@ -81,19 +86,28 @@ class ResourceHandoff:
         if self.runtime.capacity_source is not None:
             self.runtime.capacity_source.pause()
 
-    def begin(self):
+    def begin(self, lend=None):
         """Internal wakeup hint, not permission to unload or release.
 
         Withdraw dispatch synchronously before an await. The service owns the
         returned task; an HTTP/event observer must shield it, not cancel it.
         Repeated hints coalesce, including hints while a handoff is uncertain.
+
+        lend: {'models': (...), 'contender': str, 'grant': id or None} frees
+        only those idle models (rule 3b) instead of the whole device.
+        {'retire': (...)} retires only those models' unused staged
+        reservations. Only an idle handoff can lend; anything else
+        reconciles the whole device.
         """
         if self.task is not None and not self.task.done():
             return self.task
         if getattr(self.runtime, '_external_quiesce', False):
             raise RuntimeError('Physical handoff is paused by service quiescence')
+        if lend is not None and (self.snapshot()['phase'] != 'idle'
+                                 or not (lend.get('models') or lend.get('retire'))):
+            lend = None
         self._pause()
-        self.task = asyncio.create_task(self._run())
+        self.task = asyncio.create_task(self._run() if lend is None else self._lend(lend))
         return self.task
 
     def _foreign(self, view):
@@ -151,12 +165,15 @@ class ResourceHandoff:
             raise Conflict('physical allocation ownership differs')
         return row
 
-    def _natives(self):
+    def _native_map(self):
         from .omlx_client import QueuedWorker
         providers = getattr(self.runtime.queue, 'providers', {})
-        return [provider.lifecycle for model, provider in providers.items()
+        return {model: provider.lifecycle for model, provider in providers.items()
                 if isinstance(provider, QueuedWorker)
-                and self.runtime.settings.models.get(model) == self.resource]
+                and self.runtime.settings.models.get(model) == self.resource}
+
+    def _natives(self):
+        return list(self._native_map().values())
 
     def _turn_hold(self):
         source = getattr(self.runtime, 'capacity_source', None)
@@ -284,43 +301,159 @@ class ResourceHandoff:
                 self._save('unloading', contender=contender, allocations=allocations)
             await self._retire_natives()
             for allocation in allocations:
-                model = allocation['model']
-                mm = manager.models.get(model)
-                if mm is not None:
-                    if mm.lease_id != allocation['lease_id']:
-                        raise Conflict('residency pointer changed during handoff')
-                    await source_call(lambda:manager.unload(model, require_confirmed=True))
-                if await source_call(self._absent, model) is not True:
-                    raise Conflict('provider absence unconfirmed')
-                # Retire initial/sizing intents too, including their expired
-                # hold-policy charges. This operation reconfirms backend absence.
-                if await source_call(self.initial.snapshot,model) is not None:
-                    await source_call(lambda:self.initial.reconcile_absent(
-                        model, confirm_absent=self._absent))
-                rows = await source_call(lambda:manager.sc.list_leases(
-                    resource_id=self.resource, service_id=self.initial.service))
-                row = self._exact(rows, allocation)
-                if row.get('status') == 'active' or needs_settlement(row):
-                    if await source_call(self._absent, model) is not True:
-                        raise Conflict('provider absence changed before settlement')
-                    await source_call(manager.sc.release_lease, allocation['lease_id'])
-                    rows = await source_call(lambda:manager.sc.list_leases(
-                        resource_id=self.resource, service_id=self.initial.service))
-                    row = self._exact(rows, allocation)
-                if row.get('status') not in ('released', 'expired', 'cancelled') or needs_settlement(row):
-                    raise Conflict('physical release unconfirmed')
+                await self._settle(allocation)
             return self._finish()
         except asyncio.CancelledError:
             self._save('uncertain')
             raise  # cancellation never resumes or declares physical settlement
         except Exception:
+            return self._failed()
+
+    def _failed(self):
+        self._save('uncertain')
+        # A failed unload may still own residency. Keep metadata renewal
+        # available while dispatch remains paused and reconciliation waits.
+        manager = self.runtime.manager
+        binding = getattr(manager, 'residency_renewal', None)
+        if manager.models and binding is not None:
+            binding.resume()
+        return self.snapshot()
+
+    async def _settle(self, allocation):
+        """Unload one exact manager allocation, confirm absence, then release it."""
+        manager = self.runtime.manager
+        model = allocation['model']
+        mm = manager.models.get(model)
+        if mm is not None:
+            if mm.lease_id != allocation['lease_id']:
+                raise Conflict('residency pointer changed during handoff')
+            await source_call(lambda:manager.unload(model, require_confirmed=True))
+        if await source_call(self._absent, model) is not True:
+            raise Conflict('provider absence unconfirmed')
+        # Retire initial/sizing intents too, including their expired
+        # hold-policy charges. This operation reconfirms backend absence.
+        if await source_call(self.initial.snapshot,model) is not None:
+            await source_call(lambda:self.initial.reconcile_absent(
+                model, confirm_absent=self._absent))
+        rows = await source_call(lambda:manager.sc.list_leases(
+            resource_id=self.resource, service_id=self.initial.service))
+        row = self._exact(rows, allocation)
+        if row.get('status') == 'active' or needs_settlement(row):
+            if await source_call(self._absent, model) is not True:
+                raise Conflict('provider absence changed before settlement')
+            await source_call(manager.sc.release_lease, allocation['lease_id'])
+            rows = await source_call(lambda:manager.sc.list_leases(
+                resource_id=self.resource, service_id=self.initial.service))
+            row = self._exact(rows, allocation)
+        if row.get('status') not in ('released', 'expired', 'cancelled') or needs_settlement(row):
+            raise Conflict('physical release unconfirmed')
+
+    def _lendable(self, lend):
+        """Synchronous recheck after dispatch paused; any change declines the lend."""
+        journal = self.runtime.queue.supervisor.journal
+        natives = self._native_map()
+        grant = lend.get('grant')
+        if grant is not None and journal.lent_turn(grant) != 'away':
+            return False  # the turn called again, ended or runs: its worker stays
+        for model in lend.get('models', ()):
+            if self.runtime.settings.models.get(model) != self.resource:
+                return False
+            if journal.has_active_model(self.resource, model):
+                return False
+            lifecycle = natives.get(model)
+            if lifecycle is not None:
+                if lifecycle.active or lifecycle.resident is None:
+                    return False
+                continue
+            mm = self.runtime.manager.models.get(model)
+            if mm is None or getattr(mm, 'in_flight', 0) or not getattr(mm, 'managed', False):
+                return False
+        pending = set(journal.pending_models(self.resource)) if lend.get('retire') else ()
+        for model in lend.get('retire', ()):
+            lifecycle = natives.get(model)
+            saved = self.initial.snapshot(model)
+            if (self.runtime.settings.models.get(model) != self.resource or model in pending
+                    or journal.has_active_model(self.resource, model)
+                    or model in self.runtime.manager.models
+                    or (lifecycle is not None and (lifecycle.active or lifecycle.resident is not None))
+                    or saved is None or saved['state'] not in ('queued', 'reserved')):
+                return False
+        return True
+
+    async def _lend(self, lend):
+        """Rule 3b: free only the named idle worker or model; the rest keep running.
+
+        No quiescence: running calls on the other worker carry on, and only
+        dispatch waits while the lent worker stops. Each native worker ends
+        through its own stop -> absence -> exact reservation reconciliation;
+        a managed model through the same exact unload and release as _run.
+        A 'retire' entry releases only a staged reservation nothing will use,
+        after a fresh absence read. Anything unconfirmed leaves the handoff
+        uncertain, as _run does.
+        """
+        manager = self.runtime.manager
+        try:
+            self._save('lending', contender=lend.get('contender'), allocations=[])
+            source = getattr(self.runtime, 'capacity_source', None)
+            if source is not None:
+                await source.drain()
+            if not self._lendable(lend):
+                # Work reached the model before dispatch paused: no lend.
+                result = self._finish()
+                self._observe()
+                return result
+            natives = self._native_map()
+            # Exact pointers, taken before any await can change inventory.
+            leases = {model: manager.models[model].lease_id
+                      for model in lend.get('models', ()) if model not in natives}
+            rows = None
+            for model in lend.get('models', ()):
+                lifecycle = natives.get(model)
+                if lifecycle is not None:
+                    log.info('Lending native worker resource=%s model=%s to=%s',
+                             self.resource, model, lend.get('contender'))
+                    await lifecycle.release_resident('resource_lend')
+                    if lifecycle.active or lifecycle.resident is not None:
+                        raise Conflict('native worker still owns the resource')
+                    continue
+                if rows is None:
+                    rows = await source_call(lambda:manager.sc.list_leases(
+                        resource_id=self.resource, service_id=self.initial.service))
+                log.info('Unloading idle model resource=%s model=%s for=%s',
+                         self.resource, model, lend.get('contender'))
+                await self._settle(self._allocation(rows, model, leases[model]))
+            for model in lend.get('retire', ()):
+                log.info('Retiring unused reservation resource=%s model=%s', self.resource, model)
+                result = await source_call(lambda:self.initial.reconcile_absent(
+                    model, confirm_absent=self._absent))
+                if result.get('state') != 'retired':
+                    raise Conflict('unused reservation retirement unconfirmed')
+            if lend.get('grant') is not None:
+                for model in lend.get('models', ()):
+                    self.lent[model] = lend['grant']
+            result = self._finish()
+            self._observe()
+            return result
+        except asyncio.CancelledError:
             self._save('uncertain')
-            # A failed unload may still own residency. Keep metadata renewal
-            # available while dispatch remains paused and reconciliation waits.
-            binding = getattr(manager, 'residency_renewal', None)
-            if manager.models and binding is not None:
-                binding.resume()
-            return self.snapshot()
+            raise
+        except Exception:
+            return self._failed()
+
+    def _observe(self):
+        """A fresh observation after a lend, so the other worker's next call need not wait."""
+        source = getattr(self.runtime, 'capacity_source', None)
+        manager = self.runtime.manager
+        if source is None or source.paused or not hasattr(manager, '_collect_stats'):
+            return
+        async def observe():
+            await source.refresh(await source_call(manager._collect_stats))
+        def observed(task):
+            if not task.cancelled() and task.exception() is not None:
+                log.warning('Observation after lend incomplete resource=%s: %s',
+                            self.resource, type(task.exception()).__name__)
+        self.followup = asyncio.create_task(observe())
+        self.followup.add_done_callback(observed)
 
     def _finish(self):
         self._save('idle', allocations=[])

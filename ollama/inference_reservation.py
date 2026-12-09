@@ -287,22 +287,29 @@ class InitialReservations:
                    (receipt['expires_at'], row['model']))
         return row['lease_id']
 
-    def stage(self, model, *, resource, service_id, memory_mb, ttl_seconds):
+    def stage(self, model, *, resource, service_id, memory_mb, ttl_seconds, priority=None):
         """Request for actual queued demand, without authorizing provider load.
 
         The caller must establish demand; startup, affinity and model presence
         are not demand. This metadata intent is not another allocation ledger.
         A promoted reservation is consumed once by reserve(), after a fresh
         physical-fit check by the owning capacity controller.
+
+        priority overrides the configured lease priority for a NEW request
+        only (a lent worker reloading for its returning turn). A saved
+        queued or reserved row keeps the place it already has.
         """
+        if priority not in (None, 'low', 'normal', 'high'):
+            raise ValueError('invalid lease priority')
         return self._reserve(model, resource=resource, service_id=service_id,
-                             memory_mb=memory_mb, ttl_seconds=ttl_seconds, consume=False)
+                             memory_mb=memory_mb, ttl_seconds=ttl_seconds, consume=False,
+                             priority=priority)
 
     def reserve(self, model, *, resource, service_id, memory_mb, ttl_seconds):
         return self._reserve(model, resource=resource, service_id=service_id,
                              memory_mb=memory_mb, ttl_seconds=ttl_seconds, consume=True)
 
-    def _reserve(self, model, *, resource, service_id, memory_mb, ttl_seconds, consume):
+    def _reserve(self, model, *, resource, service_id, memory_mb, ttl_seconds, consume, priority=None):
         exclusive = model in self.exclusive_models
         memory_mb = self.required_memory(model, memory_mb)
         if (self.models.get(model) != resource or service_id != self.service or
@@ -335,7 +342,8 @@ class InitialReservations:
                 queue_options = ({'wait_s':self.wait_s} if self.wait_s is not None
                                  else {'wait':True} if self.wait else {})
                 dimensions = {'exclusive': True} if exclusive else {'memory_mb': memory_mb}
-                priority = ({'priority': self.lease_priority[model]}
+                priority = ({'priority': priority} if priority is not None else
+                            {'priority': self.lease_priority[model]}
                             if model in self.lease_priority else {})
                 receipt = self.client.request_lease(resource_id=resource,
                     model=model, service_id=service_id, ttl_seconds=ttl_seconds, **dimensions,
