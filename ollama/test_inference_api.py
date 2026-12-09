@@ -91,9 +91,17 @@ class DurableAPI(unittest.IsolatedAsyncioTestCase):
         self.binding_required.add('qwen')
         direct = (await submit('old')).json()
         self.assertIsNone(journal.get(direct['id'], 'creative')['offering'])
-        self.binding_required.clear()
         self.assertEqual((await submit('old')).json()['id'], direct['id'])
         self.assertIsNone(journal.get(direct['id'], 'creative')['offering'])
+        self.binding_required.clear()
+        # Once its owner may use the group, the old key joins it under the name it asked for
+        # (turn-end release, task 1928). It keeps its worker until a turn of it ends.
+        joined = (await submit('old')).json()
+        self.assertEqual((joined['id'], joined['model']), (direct['id'], 'qwen-b'))
+        row = journal.get(direct['id'], 'creative')
+        self.assertEqual((row['offering'], row['requested_model'], row['worker_assigned']), ('qwen', 'qwen-b', 1))
+        old_call = {'key': 'old-call', 'request': {'model': 'qwen-b', 'messages': [{'role': 'user', 'content': 'hi'}]}}
+        self.assertEqual((await self.client.post(url + '/' + direct['id'] + '/executions', json=old_call)).status_code, 202)
         fresh = (await submit('fresh')).json()
         row = journal.get(fresh['id'], 'creative')
         self.assertEqual((fresh['model'], row['offering'], row['worker_assigned']), ('qwen-b', 'qwen', 0))

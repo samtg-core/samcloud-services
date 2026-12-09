@@ -325,6 +325,14 @@ class Arbiter:
                 """).fetchall()
                 for row in dependencies:
                     self._inherit_worker(row['id'], row['offering'], row['worker'])
+                # Turns that ended before turn-end release existed still hold
+                # their worker (Obelisk, 9 Dec: queued explicit_yield and
+                # parallel_call_ended grants, all assigned). Release them once.
+                for row in self.db.execute("""SELECT * FROM grants WHERE state='queued'
+                        AND lifetime='work_session' AND worker_assigned=1 AND release_requested=0
+                        AND handoff_reason IN ('explicit_yield','idle_grace','parallel_call_ended')""").fetchall():
+                    if self._turn_over(row):
+                        self._release_worker(row['id'])
         from .inference_telemetry import install, notify
         install(self.db)
         self._telemetry_seq = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM metadata_events').fetchone()[0]
@@ -400,10 +408,7 @@ class Arbiter:
         for row in rows:
             if self._passes_external_head(external_arrival, row):
                 continue
-            workers = (row['model'],)
-            if row['offering'] and not row['worker_assigned'] and self.stint_policy:
-                workers = dict(self.stint_policy.worker_groups).get(row['offering'], workers)
-            for worker in workers:
+            for worker in self._workers_for(row):
                 if worker in skip_models or not self._past_parked_worker(row, worker, parked):
                     continue
                 if permitted_model is None or permitted_model(resource, worker) is True:
@@ -588,6 +593,78 @@ class Arbiter:
                 return False
         return True
 
+    def _workers_for(self, row):
+        """The workers a queued grant may start on, in order of preference.
+
+        A grant with an assigned worker has exactly that worker. A grant of a
+        worker group without one may use any member: first the worker it last
+        ran on (grants.model, which a turn-end release keeps), where its prefix
+        cache is, then the rest in group order. A new grant's model is the
+        offering, which heads its group, so it takes the plain group order.
+        """
+        if not (row['offering'] and not row['worker_assigned'] and self.stint_policy):
+            return (row['model'],)
+        group = dict(self.stint_policy.worker_groups).get(row['offering'])
+        if not group:
+            return (row['model'],)
+        return tuple(dict.fromkeys((row['model'], *group))) if row['model'] in group else group
+
+    def _release_worker(self, grant_id):
+        """Turn end: the grant's next call may start on any free worker of its group.
+
+        Within a turn the worker stays assigned: tool rounds (external_wait,
+        external_return) and dependency waits (dependency_wait,
+        dependency_return) keep it, because that worker holds the turn's KV
+        cache. Measured on Obelisk 9 Dec 10:53 UTC (doc 1205 I-4, task 1928):
+        calls of grants still assigned to worker A after their turn ended
+        waited 20-27 min while worker B was free. grants.model is kept as the
+        preference for the next call (_workers_for).
+
+        A grant opened on a worker's own name has no offering. On Obelisk
+        every live one predates worker groups (created before 7 Dec), among
+        them 8973b3c3 from the 10:53 case. One opened on the group's own name
+        joins the group here: that is what submit opens for that name today,
+        for any caller, and its public name and binding check are unchanged.
+        One opened on another member's name (the -b engine) joins only when
+        its owner resubmits with permission for the group (submit's
+        member_offering), because a caller permitted only that member keeps a
+        grant pinned to it on purpose, and the journal cannot see permissions.
+        """
+        if not (self.stint_policy and self.stint_policy.worker_groups):
+            return
+        groups = dict(self.stint_policy.worker_groups)
+        row = self.db.execute('SELECT * FROM grants WHERE id=?', (grant_id,)).fetchone()
+        if row is None or row['state'] != 'queued' or row['lifetime'] != 'work_session':
+            return
+        if row['offering'] in groups:
+            self.db.execute('UPDATE grants SET worker_assigned=0 WHERE id=?', (grant_id,))
+        elif row['offering'] is None and row['requested_model'] is None and row['model'] in groups:
+            self.db.execute('UPDATE grants SET offering=model,worker_assigned=0 WHERE id=?', (grant_id,))
+
+    def _turn_over(self, row):
+        """A queued work-session grant whose turn has ended (it may still hold its worker)."""
+        if row['state'] != 'queued' or row['lifetime'] != 'work_session' or row['release_requested']:
+            return False
+        if row['handoff_reason'] == 'idle_grace':
+            return True
+        if row['handoff_reason'] == 'explicit_yield':
+            return not self._dependency_outstanding(row)
+        return row['handoff_reason'] == 'parallel_call_ended' and self._answered(row)
+
+    def _dependency_outstanding(self, grant):
+        """A call of this owner that yielded this grant (yield_grant_keys) has not ended."""
+        return self.db.execute("""SELECT 1 FROM executions e JOIN grants c ON c.id=e.grant_id
+            WHERE c.owner=? AND c.resource=? AND c.id!=? AND e.state IN ('queued','running','uncertain')
+            AND EXISTS (SELECT 1 FROM json_each(e.yield_grant_keys) WHERE value=?) LIMIT 1""",
+            (grant['owner'], grant['resource'], grant['id'], grant['client_key'])).fetchone() is not None
+
+    def _answered(self, grant):
+        """The grant's last call completed with a final answer, not tool calls, and no dependency returned to it."""
+        last = self.db.execute("SELECT id,state FROM executions WHERE grant_id=? AND state!='queued' "
+                               "ORDER BY rowid DESC LIMIT 1", (grant['id'],)).fetchone()
+        return (last is not None and last['state'] == 'complete'
+                and not self._ended_with_tool_calls(last['id']) and not self._has_return_credit(grant['id']))
+
     def _expire_parked(self, resource, now):
         """A parked turn whose grace lapsed loses its place, like any idle turn."""
         cutoff = self._parked_cutoff(now)
@@ -598,6 +675,7 @@ class Arbiter:
                 ORDER BY queue_order""", (resource, cutoff)).fetchall():
             self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,
                 handoff_reason='idle_grace',updated=? WHERE id=?""", (self._next_order(), now, row['id']))
+            self._release_worker(row['id'])
 
     def _pending_worker_assignments(self, resource):
         """Project queued demand onto physical reservations in arrival order."""
@@ -612,7 +690,7 @@ class Arbiter:
                 ORDER BY g.queue_order,g.seq""", (resource,)):
             worker = row['model']
             if not row['worker_assigned'] and row['offering'] in groups:
-                worker = next((name for name in groups[row['offering']] if name not in occupied
+                worker = next((name for name in self._workers_for(row) if name not in occupied
                                and self._past_parked_worker(row, name, parked)), worker)
             occupied.add(worker)
             yield row, worker
@@ -700,10 +778,21 @@ class Arbiter:
             self.db.execute("UPDATE grants SET state='queued',yield_requested=0,"
                 "handoff_reason=?,updated=? WHERE id=?", (reason, now, grant['id']))
             return
+        # The turn is over when its owner yielded it (unless the yield came from
+        # a dependency call that is still outstanding: the turn waits for it),
+        # when it sat idle past the grace, or when a second-lane call ended with
+        # a final answer. fair_share, head_wait and capacity_changed can fall
+        # between two calls of one turn, so they keep the worker; the turn's
+        # later yield releases it (_request_yield).
+        turn_ended = (reason == 'idle_grace'
+                      or (reason == 'explicit_yield' and not self._dependency_outstanding(grant))
+                      or (reason == 'parallel_call_ended' and self._answered(grant)))
         self._close_parent_continuations(grant['id'])
         self.db.execute("""UPDATE grants SET state='queued',queue_order=?,
             stint_started=NULL,idle_since=NULL,yield_requested=0,handoff_reason=?,updated=?
             WHERE id=?""", (self._next_order(), reason, now, grant['id']))
+        if turn_ended:
+            self._release_worker(grant['id'])
 
     def _has_return_credit(self, parent_id):
         return self.db.execute("SELECT 1 FROM dependency_continuations "
@@ -846,6 +935,19 @@ class Arbiter:
                     (old['id'],)).fetchone()
                 if (dict(attribution) if attribution else None) != runtime_binding:
                     raise Conflict('Grant runtime attribution changed')
+                groups = dict(self.stint_policy.worker_groups) if self.stint_policy else {}
+                joined = (member_offering if model in groups.get(member_offering, ())[1:]
+                          else model if model in groups else None)
+                if (joined and old['offering'] is None and old['requested_model'] is None
+                        and old['model'] == model and old['lifetime'] == 'work_session'):
+                    # A grant opened on a worker's own name before worker
+                    # groups joins the group as submit would open it today.
+                    # Within a turn it keeps its worker; between turns it is free.
+                    self.db.execute('UPDATE grants SET offering=?,requested_model=? WHERE id=?',
+                                    (joined, None if joined == model else model, old['id']))
+                    if self._turn_over(old):
+                        self.db.execute('UPDATE grants SET worker_assigned=0 WHERE id=?', (old['id'],))
+                    return dict(self._owned(old['id'], owner))
                 return dict(old)
             now = time.time()
             grant_id = uuid.uuid4().hex
@@ -1017,6 +1119,7 @@ class Arbiter:
                     self.db.execute("UPDATE grants SET queue_order=?,stint_started=NULL,idle_since=NULL,"
                                     "handoff_reason='idle_grace',updated=? WHERE id=?",
                                     (self._next_order(), now, grant_id))
+                    self._release_worker(grant_id)
             elif self.stint_policy is not None and grant['state'] == 'queued':
                 # Empty grants don't bank a place while their tools run. A
                 # returning conversation joins when it actually has ready work.
@@ -1153,9 +1256,8 @@ class Arbiter:
             (*executions, head['id'], policy.capacity_parallel)).fetchall()
         if len(rows) != len(owners) + 1 or any(row['operation'] != 'chat' for row in rows):
             return None
-        candidates = (head['model'],)
-        if head['offering'] and not head['worker_assigned']:
-            candidates = dict(policy.worker_groups).get(head['offering'], candidates)
+        # Preference comes from the saved grant, not the worker _ready_grant chose.
+        candidates = self._workers_for(self.db.execute('SELECT * FROM grants WHERE id=?', (head['id'],)).fetchone())
         parked = self._parked_workers(resource) if continuation is None else ()
         for candidate in candidates:
             if candidate not in active_models and self._past_parked_worker(head, candidate, parked) and all(
@@ -1398,7 +1500,11 @@ class Arbiter:
                 self.db.execute("UPDATE grants SET handoff_reason='external_wait',updated=? WHERE id=?",
                                 (time.time(), row['id']))
                 return dict(self.db.execute('SELECT * FROM grants WHERE id=?', (row['id'],)).fetchone())
-            return self._request_yield(row)
+            # A late lifecycle event for a call that asked for tools, on a turn
+            # already handed off between its calls, does not end the turn.
+            turn_end = terminal_turn or not (latest['state'] == 'complete'
+                                             and self._ended_with_tool_calls(latest['id']))
+            return self._request_yield(row, turn_end=turn_end)
 
     def yield_by_keys(self, owner, grant_keys):
         """The owner's process is gone: hand off every stint it holds by key.
@@ -1439,6 +1545,7 @@ class Arbiter:
                     self.db.execute("""UPDATE grants SET queue_order=?,stint_started=NULL,
                         idle_since=NULL,yield_requested=0,handoff_reason='explicit_yield',updated=?
                         WHERE id=?""", (self._next_order(), time.time(), row['id']))
+                    self._release_worker(row['id'])
                     outcome = 'yielded'
                 elif row['state'] == 'queued' and row['handoff_reason'] == 'explicit_yield':
                     outcome = 'already_yielded'
@@ -1508,7 +1615,14 @@ class Arbiter:
             row = self._owned(grant_id, owner)
             return self._request_yield(row)
 
-    def _request_yield(self, row):
+    def _request_yield(self, row, *, turn_end=True):
+        """turn_end: the owner says this turn is over, so its worker is released too.
+
+        A granted grant releases it in _handoff. A grant already handed off
+        between calls (fair_share, head_wait, capacity_changed, or a second
+        lane's parallel_call_ended) releases it here. A turn parked on its own
+        tool round or on its dependency keeps its place and its worker.
+        """
         if row['lifetime'] != 'work_session':
             raise Conflict('only work-session grants can yield')
         returning = self._has_return_credit(row['id'])
@@ -1517,8 +1631,15 @@ class Arbiter:
             self.db.execute("UPDATE grants SET queue_order=?,stint_started=NULL,"
                 "idle_since=NULL,handoff_reason='explicit_yield',updated=? WHERE id=?",
                 (self._next_order(), time.time(), row['id']))
+            if turn_end:
+                self._release_worker(row['id'])
             return dict(self._owned(row['id'], row['owner']))
         if row['state'] in ('released', 'cancelled', 'queued') or row['release_requested']:
+            if (turn_end and row['state'] == 'queued' and not row['release_requested']
+                    and row['worker_assigned'] and row['handoff_reason'] not in (
+                        'external_wait', 'external_return', 'dependency_wait', 'dependency_return')):
+                self._release_worker(row['id'])
+                return dict(self._owned(row['id'], row['owner']))
             return dict(row)
         if row['active_execution'] or row['state'] == 'uncertain':
             self.db.execute('UPDATE grants SET yield_requested=1 WHERE id=?', (row['id'],))
