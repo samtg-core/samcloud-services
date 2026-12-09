@@ -758,6 +758,62 @@ class Arbiter:
              1 if for_service else 0, cutoff, cutoff),
         ).fetchone() is not None
 
+    def tool_lenders(self, resource):
+        """(worker, grant) of turns parked on their own external job, in queue order (rule 3b).
+
+        A turn whose lifecycle yield came between tool calls (external_wait)
+        and has no call running. It may lend its own worker, and only that
+        worker, to the queued service lease its tool waits on.
+        """
+        required(resource)
+        cutoff = self._parked_cutoff()
+        return [(row['model'], row['id']) for row in self.db.execute(
+            """SELECT model,id FROM grants WHERE resource=? AND release_requested=0
+               AND lifetime='work_session' AND worker_assigned=1
+               AND handoff_reason='external_wait' AND active_execution IS NULL
+               AND (state='queued' OR (state='granted' AND yield_requested=0))
+               AND (? IS NULL OR (idle_since IS NOT NULL AND idle_since>?))
+               ORDER BY queue_order""", (resource, cutoff, cutoff))]
+
+    def dependency_lenders(self, resource):
+        """(child model, parent worker, parent grant) for parked parents whose own child waits.
+
+        The child is a queued execution-lifetime call that took its parent's
+        place; the parent is in dependency_wait on the same resource and owner.
+        A child naming another owner's grant, or a grant on another resource,
+        never got a continuation (enqueue), so it lends nothing.
+        """
+        required(resource)
+        return [tuple(row) for row in self.db.execute(
+            """SELECT c.model, p.model, p.id FROM dependency_continuations h
+               JOIN executions e ON e.id=h.execution_id JOIN grants c ON c.id=e.grant_id
+               JOIN grants p ON p.id=h.parent_grant_id
+               WHERE c.resource=? AND h.phase IN ('pending','active') AND e.state='queued'
+                 AND c.state='queued' AND c.lifetime='execution' AND c.release_requested=0
+                 AND p.state='queued' AND p.handoff_reason='dependency_wait'
+                 AND p.release_requested=0 AND p.worker_assigned=1
+                 AND p.owner=c.owner AND p.resource=c.resource AND c.model!=p.model
+               ORDER BY p.queue_order""", (resource,))]
+
+    def lent_turn(self, grant_id):
+        """Where a turn that lent its worker stands: 'returning', 'away' or None.
+
+        'returning': it has a call queued for its worker. 'away': it is still
+        parked on its tool, or back from it with no call yet. None: it ended,
+        yielded, lost its place or is running, so the lend is over.
+        """
+        row = self.db.execute(
+            """SELECT g.state, g.release_requested, g.active_execution,
+                   g.handoff_reason IN ('external_wait','external_return','dependency_wait','dependency_return')
+                   OR EXISTS (SELECT 1 FROM dependency_continuations h
+                              WHERE h.parent_grant_id=g.id AND h.phase='returned') AS kept,
+                   EXISTS (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued') AS ready
+               FROM grants g WHERE g.id=?""", (grant_id,)).fetchone()
+        if (row is None or row['state'] not in ('queued', 'granted') or row['release_requested']
+                or row['active_execution'] or not row['kept']):
+            return None
+        return 'returning' if row['ready'] else 'away'
+
     def _handoff(self, grant, reason, now):
         """Yield scheduling preference, not residency, saved results or executions."""
         if grant['active_execution'] or grant['state'] != 'granted':
