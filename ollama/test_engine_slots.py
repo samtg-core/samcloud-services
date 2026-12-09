@@ -124,6 +124,23 @@ class SlotPolicy(unittest.TestCase):
             StintPolicy(capacity_parallel=True, slots_per_worker=4)
 
 
+class HostConfigs(unittest.TestCase):
+    """Obelisk's Splash engines get 4 slots; every other model and host keeps 1."""
+
+    def test_obelisk_splash_engines_have_four_slots_and_slice_one(self):
+        from .inference_bootstrap import QueueSettings
+        hosts = Path(__file__).resolve().parent.parent / 'deploy' / 'hosts'
+        splash = ('inkling-2-mini:26b-splash-dflash2-128k', 'inkling-2-mini:26b-splash-dflash2-128k-b')
+        for name in ('queue.json', 'ordinary-queue.json'):
+            with self.subTest(host='obelisk', config=name):
+                policy = QueueSettings.from_file(hosts / 'obelisk' / name).stint_policy
+                self.assertEqual(policy.slots_per_worker, 4)
+                self.assertEqual({model: policy.slots(model) for model in splash}, dict.fromkeys(splash, 4))
+                self.assertEqual(policy.slots('qwen4:35b-a3b-bf16'), 1)
+            with self.subTest(host='slice', config=name):
+                self.assertEqual(QueueSettings.from_file(hosts / 'slice' / name).stint_policy.slots_per_worker, 1)
+
+
 class OneSlotIsToday(Journal):
     """slots_per_worker=1 keeps one holder per worker (the existing suites run it unchanged)."""
 
@@ -520,7 +537,7 @@ class SlotsWithRuleThreeB(lend.PerWorkerLend):
 def load_tests(loader, tests, pattern):
     """Run SlotsWithRuleThreeB's own tests only; its base's run in test_per_worker_lend."""
     suite = unittest.TestSuite()
-    for case in (SlotPolicy, OneSlotIsToday, EngineSlots, SharedLifecycle):
+    for case in (SlotPolicy, HostConfigs, OneSlotIsToday, EngineSlots, SharedLifecycle):
         suite.addTests(loader.loadTestsFromTestCase(case))
     suite.addTests(SlotsWithRuleThreeB(name) for name in loader.getTestCaseNames(SlotsWithRuleThreeB)
                    if name.startswith('test_slots_'))
