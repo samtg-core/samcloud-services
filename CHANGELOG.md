@@ -1,5 +1,12 @@
 # Changelog & Working Notes
 
+## Unreleased — Obelisk: two local Ollama offerings
+
+Obelisk admits `local/qwen4-35b-a3b:q4` (40,960 MB) and `local/inkling-2-mini:q6`
+(28,672 MB) on gpu-0 at low lease priority, both served by the Ollama 0.40.21
+backend on 11438 with a 64K context. They queue behind crew work like any other
+offering. Deployed on top of the live c4cc64e composition.
+
 ## Unreleased — embeddings wait their turn (ticket 1251)
 
 On 4 Dec at 20:39 UTC, Slice answered hermes-obelisk's `POST /v1/embeddings`
