@@ -518,6 +518,100 @@ class PairCapacityEvidence(unittest.TestCase):
         source.paused = True
         self.assertFalse(source.permitted_pair('gpu', 'eng', vision))
 
+    def test_cold_vision_model_with_a_current_claim_may_load_beside_native_workers(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_capacity_source import ManagerCapacitySource
+
+        vision = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit'
+        initial = Mock()
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-vlm'}
+        runtime = SimpleNamespace(capacity=SimpleNamespace(),
+                                  manager=SimpleNamespace(initial_reservations=initial))
+        source = ManagerCapacitySource(runtime, None)
+        source.permitted_model = Mock(return_value=True)
+        source.native_lifecycle = lambda model: SimpleNamespace() if model == 'eng' else None
+        source.native_leases['gpu', 'eng'] = ('lease-eng', time.time() + 120, 'exec-1')
+        source.observed_residency['gpu', vision] = (vision, None, None)
+        allowed = lambda: source.permitted_pair('gpu', 'eng', vision)
+        self.assertFalse(allowed())  # cold with no staged claim
+        source.observed_cold_reservations['gpu', vision] = ('lease-vlm', time.time() + 60)
+        self.assertTrue(allowed())
+        for snapshot in (None, {'state': 'queued', 'lease_id': 'lease-vlm'},
+                         {'state': 'reserved', 'lease_id': 'other'}):
+            initial.snapshot.return_value = snapshot
+            self.assertFalse(allowed())
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-vlm'}
+        source.permitted_model.return_value = None
+        self.assertFalse(allowed())
+        source.permitted_model.return_value = True
+        source.observed_cold_reservations['gpu', vision] = ('lease-vlm', time.time() - 1)
+        self.assertFalse(allowed())
+        source.observed_cold_reservations['gpu', vision] = ('lease-eng', time.time() + 60)
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-eng'}
+        self.assertFalse(allowed())
+
+    def test_held_turn_loads_a_cold_vision_model_beside_both_engines_and_gets_its_worker_back(self):
+        # Task 1925 c-10:40: the VLM idles out after 300 s. A held turn's
+        # vision child must load it cold beside both held engines when the
+        # cold-capacity check passed, not wait for a handoff.
+        import tempfile, time
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from .inference_arbiter import Arbiter, StintPolicy
+        from .inference_capacity_source import ManagerCapacitySource
+
+        vision = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit'
+        initial = Mock()
+        initial.snapshot.return_value = {'state': 'reserved', 'lease_id': 'lease-vlm'}
+        source = ManagerCapacitySource(SimpleNamespace(capacity=SimpleNamespace(),
+            manager=SimpleNamespace(initial_reservations=initial)), None)
+        source.permitted_model = Mock(return_value=True)
+        source.native_lifecycle = lambda model: SimpleNamespace() if model in ('eng', 'eng-b') else None
+        expiry = time.time() + 120
+        source.native_leases['gpu', 'eng'] = ('lease-a', expiry, None)
+        source.native_leases['gpu', 'eng-b'] = ('lease-b', expiry, None)
+        source.observed_residency['gpu', vision] = (vision, None, None)
+        source.observed_cold_reservations['gpu', vision] = ('lease-vlm', time.time() + 60)
+        # Two native engines never pair here: only the vision pair is under test.
+        pair = lambda r, a, b: (source.permitted_pair(r, a, b)
+                                if vision in (a, b) else True)
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        journal = Arbiter(Path(temp.name) / 'q.sqlite', stint_policy=StintPolicy(
+            capacity_parallel=True, worker_groups={'eng': ['eng', 'eng-b']}))
+        self.addCleanup(journal.close)
+        dispatch = lambda: journal.dispatch_next('gpu', permitted_model=lambda *_: True,
+                                                 permitted_pair=pair)
+        tools = {'choices': [{'finish_reason': 'tool_calls'}]}
+
+        def start(owner, key):
+            grant = journal.submit(owner, key, 'gpu', 'eng')
+            return grant, journal.enqueue(grant['id'], owner, key, {'operation': 'chat'})
+
+        peer, peer_call = start('obelisk', 'peer-turn')
+        dispatch()
+        parent, parent_call = start('creative', 'parent-turn')
+        self.assertEqual(dispatch()['grant']['model'], 'eng-b')
+        _, waiter = start('producer', 'waiter')
+        journal.finish(parent_call['id'], tools)
+        child = journal.submit('creative', 'vision', 'gpu', vision, lifetime='execution')
+        call = journal.enqueue(child['id'], 'creative', 'vision', {'operation': 'chat'},
+                               yield_grant_keys=('parent-turn',))
+        item = dispatch()
+        self.assertEqual(item['execution']['id'], call['id'])  # loads cold, beside both engines
+        self.assertEqual(journal.execution(peer_call['id'], 'obelisk')['state'], 'running')
+        self.assertIsNone(dispatch())  # the parent's worker is not lent to the waiter
+        journal.finish(call['id'], {'answer': 'ok'})
+        saved = journal.get(parent['id'], 'creative')
+        self.assertEqual((saved['state'], saved['model']), ('granted', 'eng-b'))
+        resumed = journal.enqueue(parent['id'], 'creative', 'resume', {'operation': 'chat'})
+        self.assertEqual(dispatch()['execution']['id'], resumed['id'])
+        self.assertEqual(journal.execution(waiter['id'], 'producer')['state'], 'queued')
+
     def test_native_pair_requires_live_worker_and_distinct_staged_reservation(self):
         import time
         from types import SimpleNamespace

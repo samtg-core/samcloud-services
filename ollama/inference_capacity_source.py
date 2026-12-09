@@ -429,25 +429,41 @@ class ManagerCapacitySource:
         return bool(intent and intent.get('state') == 'reserved' and intent.get('lease_id') == lease)
 
     def permitted_native_beside_resident(self, resource, native, other):
-        """A native worker and an already-resident vision model with its own lease.
+        """A native worker and a vision model, each on its own lease.
 
         Each runs in its own process under its own exact reservation (a Splash
-        engine and mlx-vlm on Obelisk), so running both adds no memory. This is
-        what lets a turn's vision tool run while the other engine's turn holds
-        its worker. The native side needs a confirmed lease, running or
-        resident; the vision side must be resident with an exact lease and
-        currently permitted. A cold model never loads beside a native worker
-        here, and other resident models keep the stricter rule.
+        engine and mlx-vlm on Obelisk). This is what lets a turn's vision tool
+        run while the other engine's turn holds its worker. The native side
+        needs a confirmed lease, running or resident. The vision side is either
+        resident on an exact lease, or cold with a current staged claim that
+        passed the ordinary cold-capacity check (registry and physical): it
+        then loads on the call and unloads on its cooldown, as alone. Other
+        models keep the stricter pair rule.
         """
         from .manager import match_vlm_model
         if self.paused or not match_vlm_model(other):
             return False
         held = self.native_leases.get((resource, native))
         observed = self.observed_residency.get((resource, other))
-        if (not held or not observed or observed[1] is None or not observed[2]
-                or held[0] == observed[2] or held[1] <= time.time()):
+        if not held or not observed or held[1] <= time.time():
+            return False
+        lease = observed[2] if observed[1] is not None else self._current_cold_claim(resource, other)
+        if not lease or held[0] == lease:
             return False
         return self.permitted_model(resource, other) is True
+
+    def _current_cold_claim(self, resource, model):
+        """The exact staged lease a cold model may load on, or None."""
+        claim = self.observed_cold_reservations.get((resource, model))
+        if claim is None or claim[1] <= time.time():
+            return None
+        try:
+            intent = self.runtime.manager.initial_reservations.snapshot(model)
+        except (AttributeError, OSError, RuntimeError):
+            return None
+        if not intent or intent['state'] != 'reserved' or intent['lease_id'] != claim[0]:
+            return None
+        return claim[0]
 
     def permitted_native_pair(self, resource, first, second, incumbent, candidate):
         running = self.native_leases.get((resource, first))
@@ -524,16 +540,10 @@ class ManagerCapacitySource:
             if (config.AUTO_EVICT or client._model_key(model) not in client.model_backends
                     or match_exo_tier(model) or match_vlm_model(model) or match_whisper_model(model)):
                 return False
-            claim = self.observed_cold_reservations.get((resource, model))
-            if claim is None or claim[1] <= time.time():
+            claim = self._current_cold_claim(resource, model)
+            if claim is None:
                 return False
-            try:
-                intent = manager.initial_reservations.snapshot(model)
-            except (OSError, RuntimeError):
-                return False
-            if not intent or intent['state'] != 'reserved' or intent['lease_id'] != claim[0]:
-                return False
-            leases.append(claim[0])
+            leases.append(claim)
         return len(set(leases)) == len(leases)
 
     def guard(self,resource):
