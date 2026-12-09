@@ -1,4 +1,4 @@
-## Report a failed foreground Hermes turn to the queue
+## 2026-12-05 — Report a failed foreground Hermes turn to the queue
 
 For Hermes 0.21.6 seats using the queue provider, launch the stdio gateway with
 `python -m ollama.hermes_queue_gateway` inside the existing stream holder.
