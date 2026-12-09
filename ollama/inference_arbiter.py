@@ -1449,8 +1449,8 @@ class Arbiter:
         resource = owners[0]['resource']
         active_models = {owner['model'] for owner in owners}
         slotted = self._slotted
-        # Task 1931: with engine slots, a head that cannot start keeps first
-        # claim on new memory but does not block a call that needs none.
+        # Task 1931: with engine slots, a head the capacity check refuses keeps
+        # first claim on new memory but does not block a call that needs none.
         passing = continuation is None and slotted and policy.capacity_parallel
         if continuation is not None:
             if not policy.capacity_parallel and self._ready_grant(resource) is not None:
@@ -1472,9 +1472,9 @@ class Arbiter:
             aged = self._aged_head(resource, time.time())
             if ((aged is not None and aged['model'] not in active_models and self._passes_aged_head(head, aged))
                     or self._passes_registry_head(resource, head)):
-                return self._pass_without_memory(owners, permitted_model, permitted_pair, head) if passing else None
+                return None
         if head is None or (head['model'] in active_models and not slotted) or head['release_requested']:
-            return self._pass_without_memory(owners, permitted_model, permitted_pair, head) if passing else None
+            return None
         models = active_models | {head['model']}
         if not policy.capacity_parallel and not models <= set(policy.parallel_models):
             return None
@@ -1532,44 +1532,54 @@ class Arbiter:
         return len(rows) == len(owners) + 1 and all(row['operation'] == 'chat' for row in rows)
 
     def _pass_without_memory(self, owners, permitted_model, permitted_pair, head):
-        """A later call that needs no new memory, when the parallel lane's head cannot start.
+        """A later call that needs no new memory, when the capacity check refuses the parallel lane's head.
 
-        claude-producer, task 1931 (10 Dec): a head that cannot start keeps
-        first claim on new memory, but it no longer blocks work that needs
-        none. With engine slots that is a call that joins a worker an owner is
-        running on, while it has a free slot, or a call whose turn (or parked
-        parent) already holds a slot on its worker. Anything that needs a new
-        reservation still waits behind the head, in order. On Obelisk on
-        9 Dec, a vision call that could not start held every pooled turn
-        from 18:56 to 23:03 UTC while engine A ran one call.
+        Task 1931 (claude-producer, 10 Dec, refined on the #258 review): a
+        head refused for a reason joins cannot affect (its pair permission,
+        or a pin to a cold worker) keeps first claim on new memory but no
+        longer blocks work that needs none. With engine slots that is a call
+        that joins a worker an owner runs on, while it has a free slot, or a
+        call whose turn (or parked parent) already holds a slot on its worker.
+        A call that needs a new reservation still waits behind the head. On
+        Obelisk on 9 Dec, a vision call that could not start held every
+        pooled turn from 18:56 to 23:03 UTC while engine A ran one call.
 
-        A pass never joins a worker a parked turn may lend (rule 3b: its own
-        tool's service lease, or its own dependency child). Another holder
-        there would keep the lend refused, and that lend is the head's next
-        memory. A call placed after a foreign registry head joins only a
-        running worker. The worker's own permission still decides, and a
-        worker no owner runs on also needs the pair permission, which a cold
-        worker without a granted reservation does not get.
+        Nothing passes while the device must drain: an aged head (ticket
+        1242), our own registry-first head (ticket 1876), or a foreign lease
+        queued at the registry (one that fits is granted and is never a
+        head). Those heads get their memory by the running turns ending, and
+        steady joins would keep the device held for ever.
+
+        A pass never joins a worker that could be lent now: one whose only
+        slot holder is a turn parked on its own tool (tool_lenders) or on its
+        own dependency child (dependency_lenders). A worker another turn also
+        holds cannot be lent (shares_worker), so joining it costs the head
+        nothing. The worker's own permission still decides, and a worker no
+        owner runs on also needs the pair permission, which a cold worker
+        without a granted reservation does not get.
         """
         resource = owners[0]['resource']
+        if (self.foreign_head_arrivals.get(resource) is not None
+                or self._registry_head(resource) is not None
+                or self._aged_head(resource, time.time()) is not None):
+            return None
         active_models = {owner['model'] for owner in owners}
         holders = self._slot_holders(resource)
-        lent = ({worker for worker, _ in self.tool_lenders(resource)}
-                | {worker for _, worker, _ in self.dependency_lenders(resource)})
-        arrival = self.foreign_head_arrivals.get(resource)
-        skip = head['id'] if head is not None else ''
+        lenders = {*self.tool_lenders(resource),
+                   *((worker, grant) for _, worker, grant in self.dependency_lenders(resource))}
+        lendable = {worker for worker, grant in lenders if holders.get(worker, set()) <= {grant}}
         for row in self.db.execute("""SELECT g.* FROM grants g
-                WHERE g.resource=? AND g.state='queued' AND g.id!=? AND g.release_requested=0 AND EXISTS
+                WHERE g.resource=? AND g.state='queued' AND g.id!=? AND g.release_requested=0
+                AND g.queue_order>? AND EXISTS
                 (SELECT 1 FROM executions e WHERE e.grant_id=g.id AND e.state='queued')
-                ORDER BY g.queue_order""", (resource, skip)).fetchall():
-            after_foreign = self._passes_external_head(arrival, row)
+                ORDER BY g.queue_order""", (resource, head['id'], head['queue_order'])).fetchall():
             parents = self._slot_parents(row['id'])
             for worker in self._slot_order(row, holders):
                 held = holders.get(worker, set())
                 own = row['id'] in held or bool(parents & held)
-                if worker in lent or not self._has_slot(row, worker, holders):
+                if worker in lendable or not self._has_slot(row, worker, holders):
                     continue
-                if worker not in active_models and (after_foreign or not own):
+                if worker not in active_models and not own:
                     continue
                 if permitted_model is not None and permitted_model(resource, worker) is not True:
                     continue

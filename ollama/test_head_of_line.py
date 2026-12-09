@@ -4,12 +4,15 @@ claude-producer's decision on task 1931 (10 Dec 2026): a call that needs no new
 memory may pass a head that cannot start. That is a call joining a running
 engine's free slot, or one whose turn already holds a slot on its engine.
 Anything that needs a new reservation still waits behind the head, in order,
-so the head gets the next free memory first.
+so the head gets the next free memory first. Refined on the #258 review: only
+a head the capacity check refuses can be passed. An aged, registry-first or
+foreign head gets its memory by the device draining, so nothing passes it
+(test_head_of_line_review).
 
 On 9 Dec from 18:56 to 23:03 UTC, a vision call that could not start headed
 Obelisk's queue. Every pooled turn behind it waited, up to 3.6 h, while
 engine A ran one call. The #251 review scenarios rv5, rv6 and rv7 are the
-same gap with engine slots.
+same gap with engine slots; rv7 is decided the other way (drain).
 
     python -m unittest -v ollama.test_head_of_line
 """
@@ -135,11 +138,11 @@ class OneSlot(slots.Journal):
 
 
 class ForeignHead(slots.SlotsWithRuleThreeB):
-    """#251 review rv7: Obelisk's capacity source, rule 3b and an image lease, 4 slots."""
+    """#251 review rv7, decided on the #258 review: a foreign lease that does not fit gets the drain."""
 
-    async def test_rv7_refused_lend_freezes_new_turns_on_both_engines(self):
+    async def test_rv7_an_image_lease_that_does_not_fit_holds_new_turns_so_the_device_drains(self):
         await self.engines_busy()
-        guest = await self.join(self.turn('guest', 'g-turn'), 'g1', lend.B)
+        await self.join(self.turn('guest', 'g-turn'), 'g1', lend.B)
         self.journal.yield_by_key('creative', 'b-turn', 'b1')
         image = self.service('image', lend.IMAGE_MB)
         await self.refresh()
@@ -148,11 +151,7 @@ class ForeignHead(slots.SlotsWithRuleThreeB):
         self.assertIsNotNone(self.journal.foreign_head_arrivals.get('gpu'))
         fresh = self.turn('new', 'n-turn')
         self.journal.enqueue(fresh['id'], 'new', 'n1', {'operation': 'chat'})
-        item = self.dispatch()
-        self.assertIsNotNone(item, 'a new turn waits although A runs one call in 4 slots')
-        # It joins A. B is the worker the image lease waits on, so nothing new joins it.
-        self.assertEqual(item['grant']['model'], lend.A)
-        self.assertEqual(guest.item['grant']['model'], lend.B)
+        self.assertIsNone(self.dispatch(), 'a turn placed after the queued image lease started')
 
 
 def load_tests(loader, tests, pattern):
@@ -160,7 +159,7 @@ def load_tests(loader, tests, pattern):
     for case in (HeadOfLine, OneSlot):
         suite.addTests(case(name) for name in loader.getTestCaseNames(case) if name.startswith('test_'))
     # ForeignHead inherits the rule 3b suite; only its own scenario runs here.
-    suite.addTest(ForeignHead('test_rv7_refused_lend_freezes_new_turns_on_both_engines'))
+    suite.addTest(ForeignHead('test_rv7_an_image_lease_that_does_not_fit_holds_new_turns_so_the_device_drains'))
     return suite
 
 
