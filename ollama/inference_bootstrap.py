@@ -90,7 +90,7 @@ class QueueSettings:
             policy = document.get('stint_policy', {})
             if (not isinstance(policy,dict) or
                     set(policy)-{'idle_grace_seconds','fairness_seconds','parallel_models','capacity_parallel',
-                                'head_wait_seconds','worker_groups'}):
+                                'head_wait_seconds','worker_groups','slots_per_worker'}):
                 raise ValueError('explicit service-owned stint policy required')
             binding_required = document.get('binding_required', ())
             exclusive_models = document.get('exclusive_models', ())
@@ -348,6 +348,11 @@ class QueueStartup:
             reference = native_workers[offering].inference_profile()
             if any(native_workers[name].inference_profile() != reference for name in members):
                 raise ValueError('pooled workers must have the same native inference profile')
+            if (self.settings.stint_policy.slots(offering) > 1
+                    and any(native_workers[name].binding.protocol != 'splash' for name in members)):
+                # Concurrent requests per engine are measured on Splash only
+                # (doc 1205 §9); its --max-concurrent-requests defaults to 4.
+                raise ValueError('engine slots require Splash workers')
         if set(self.settings.locked_memory_models) - models:
             raise ValueError('Locked memory admission requires a configured native oMLX worker')
         manager = service.mgr
@@ -409,7 +414,7 @@ class QueueStartup:
                 manager.initial_reservations, worker, model=model,
                 resource=self.settings.models[model], service_id=service.config.SC_SERVICE_ID,
                 memory_mb=self.settings.reservation_mb[model], ttl_seconds=LEASE_TTL,
-                keep_alive_seconds=keep_alive)
+                keep_alive_seconds=keep_alive, slots=self.settings.stint_policy.slots(model))
             manager.initial_reservations.bind_provider_absence(
                 model, lambda _, worker=worker: worker.confirm_absent(worker.binding.model))
             runtime.queue.bind_omlx_worker(QueuedWorker(model, runtime.queue.supervisor.journal, lifecycle))

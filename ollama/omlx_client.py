@@ -259,13 +259,15 @@ class ReservedWorkerLifecycle:
 
     def __init__(self, reservations, worker, *, model, resource, service_id,
                  memory_mb, ttl_seconds, keep_alive_seconds=0, renewal=None,
-                 renew_margin_seconds=None, clock=time.time):
+                 renew_margin_seconds=None, clock=time.time, slots=1):
         if (not model or not resource or not service_id or
                 type(memory_mb) is not int or memory_mb <= 0 or
                 type(ttl_seconds) is not int or ttl_seconds <= 0):
             raise ValueError('A configured model, resource, service and lease size are required')
         if type(keep_alive_seconds) is not int or keep_alive_seconds < 0:
             raise ValueError('keep_alive_seconds must be a non-negative integer')
+        if type(slots) is not int or slots < 1:
+            raise ValueError('slots must be a positive integer')
         if renew_margin_seconds is None:
             renew_margin_seconds = max(2, ttl_seconds // 4)
         if type(renew_margin_seconds) is not int or not 2 <= renew_margin_seconds < ttl_seconds:
@@ -278,6 +280,12 @@ class ReservedWorkerLifecycle:
         self.memory_mb = memory_mb
         self.ttl_seconds = ttl_seconds
         self.keep_alive_seconds = keep_alive_seconds
+        # Doc 1205 I-3: up to this many executions share the one running
+        # process and its one lease. The process stays owned by one of them
+        # (worker.execution) while any runs; the last to finish decides
+        # whether it stays resident.
+        self.slots = slots
+        self._stop_wanted = False
         self.renewal = renewal
         self.renew_margin = renew_margin_seconds
         # An execution never starts on a reused worker with less lease left.
@@ -307,6 +315,21 @@ class ReservedWorkerLifecycle:
                 and self.lease_expiry - now > self.reuse_runway
                 and self.worker.running(resident.execution))
 
+    def joinable(self):
+        """A running call's live worker has a free slot for another call (doc 1205 I-3).
+
+        Same process, same lease: the owner's entry must name the live
+        process, the lease must have the runway a reused worker needs, and
+        fewer than `slots` executions may share it.
+        """
+        if self.slots < 2 or not self.active or len(self.active) >= self.slots or self.resident is not None:
+            return False
+        owner = self.worker.execution
+        lease, binding = self.active.get(owner, (None, None))
+        return (lease is not None and binding is not None and binding is self.worker.binding
+                and self.worker.running(owner) and self.lease_expiry is not None
+                and self.lease_expiry - self.clock() > self.reuse_runway)
+
     async def acquire(self, grant):
         execution = grant['active_execution']
         if execution in self.active:
@@ -314,6 +337,15 @@ class ReservedWorkerLifecycle:
         async with self.lock:
             if execution in self.active:
                 raise RuntimeError('Execution already owns an oMLX worker')
+            if self.active and self.slots > 1:
+                if not self.joinable():
+                    # Before any provider call: the call waits for a fresh
+                    # capacity observation, it is not lost or replayed.
+                    from .inference_arbiter import CapacityDeferred
+                    raise CapacityDeferred('capacity_unavailable')
+                # Another slot of the running worker; no start, no new lease.
+                self.active[execution] = self.active[self.worker.execution]
+                return self.active[execution][1]
             resident, self.resident = self.resident, None
             if resident is not None:
                 if self._reusable(resident, self.clock()):
@@ -335,6 +367,7 @@ class ReservedWorkerLifecycle:
             if not isinstance(lease, str) or not lease:
                 raise RuntimeError('Physical lease admission is unconfirmed')
             self.initial_lease, self.lease_expiry, self.renewable = lease, None, False
+            self._stop_wanted = False
             self.active[execution] = (lease, None)
             binding = await self.worker.start(execution, lease)
             if not isinstance(binding, WorkerBinding) or binding is not self.worker.binding:
@@ -377,6 +410,15 @@ class ReservedWorkerLifecycle:
             lease, owned_binding = self.active[execution]
             if owned_binding is not binding:
                 raise RuntimeError('Worker identity changed before cleanup')
+            if len(self.active) > 1:
+                # Other calls still run in the worker's other slots: leave it
+                # to them. A stop this call wanted waits for the last one.
+                del self.active[execution]
+                if self.worker.execution == execution and self.worker.running(execution):
+                    self.worker.transfer(execution, next(iter(self.active)))
+                self._stop_wanted = self._stop_wanted or not keep
+                return
+            keep, self._stop_wanted = keep and not self._stop_wanted, False
             now = self.clock()
             if (keep and self.keep_alive_seconds and self.lease_expiry is not None
                     and self.lease_expiry - now > self.reuse_runway
@@ -481,6 +523,10 @@ class ReservedWorkerLifecycle:
                                      self.resident.binding)
         elif len(self.active) == 1:
             owner, (lease, binding) = next(iter(self.active.items()))
+        elif self.active and self.worker.execution in self.active:
+            # Executions sharing the worker share its one lease.
+            owner = self.worker.execution
+            lease, binding = self.active[owner]
         else:
             owner = binding = None
         # Any outcome but success waits before the next attempt.
@@ -497,7 +543,9 @@ class ReservedWorkerLifecycle:
         if self.resident is not None and self.resident.execution == owner:
             self.resident.lease = successor
         elif owner in self.active:
-            self.active[owner] = (successor, binding)
+            for execution, (held, shared) in list(self.active.items()):
+                if held == lease:
+                    self.active[execution] = (successor, shared)
 
     async def _release_resident(self, reason):
         resident, self.resident = self.resident, None

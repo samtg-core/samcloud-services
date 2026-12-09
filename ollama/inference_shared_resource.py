@@ -358,7 +358,7 @@ class ResourceHandoff:
         for model in lend.get('models', ()):
             if self.runtime.settings.models.get(model) != self.resource:
                 return False
-            if journal.has_active_model(self.resource, model):
+            if journal.has_active_model(self.resource, model) or journal.shares_worker(self.resource, model):
                 return False
             lifecycle = natives.get(model)
             if lifecycle is not None:
