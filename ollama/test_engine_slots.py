@@ -125,20 +125,20 @@ class SlotPolicy(unittest.TestCase):
 
 
 class HostConfigs(unittest.TestCase):
-    """Obelisk's Splash engines get 4 slots; every other model and host keeps 1."""
+    """No host turns slots on: Obelisk's 4-slot trial lost on output (doc 1222)."""
 
-    def test_obelisk_splash_engines_have_four_slots_and_slice_one(self):
+    def test_obelisk_and_slice_keep_one_slot(self):
         from .inference_bootstrap import QueueSettings
         hosts = Path(__file__).resolve().parent.parent / 'deploy' / 'hosts'
         splash = ('inkling-2-mini:26b-splash-dflash2-128k', 'inkling-2-mini:26b-splash-dflash2-128k-b')
-        for name in ('queue.json', 'ordinary-queue.json'):
-            with self.subTest(host='obelisk', config=name):
-                policy = QueueSettings.from_file(hosts / 'obelisk' / name).stint_policy
-                self.assertEqual(policy.slots_per_worker, 4)
-                self.assertEqual({model: policy.slots(model) for model in splash}, dict.fromkeys(splash, 4))
-                self.assertEqual(policy.slots('qwen4:35b-a3b-bf16'), 1)
-            with self.subTest(host='slice', config=name):
-                self.assertEqual(QueueSettings.from_file(hosts / 'slice' / name).stint_policy.slots_per_worker, 1)
+        for host in ('obelisk', 'slice'):
+            for name in ('queue.json', 'ordinary-queue.json'):
+                with self.subTest(host=host, config=name):
+                    policy = QueueSettings.from_file(hosts / host / name).stint_policy
+                    self.assertEqual(policy.slots_per_worker, 1)
+                    if host == 'obelisk':
+                        self.assertEqual({model: policy.slots(model) for model in splash},
+                                         dict.fromkeys(splash, 1))
 
 
 class OneSlotIsToday(Journal):
