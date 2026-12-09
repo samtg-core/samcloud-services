@@ -772,6 +772,45 @@ class PerWorkerLend(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.lifecycles[B].resident)
         self.assert_peer_untouched()
 
+    # -- Obelisk, 9 Dec 18:56-23:03 UTC (task 1931) --------------------------------
+    async def test_vision_call_of_a_turn_that_already_lost_its_worker_still_runs(self):
+        """A vision call whose parent turn was handed off just before it was enqueued.
+
+        Replays the journal Obelisk ran from 18:56 to 23:03 UTC on 9 Dec. The
+        producer's turn went queued/capacity_changed at 18:56:29.255, 47 ms
+        after its vision grant was created and before the vision call was
+        enqueued at .526. The call named the turn in yield_grant_keys, but the
+        parent was no longer granted, so no dependency_continuations row was
+        written. Vision's own 8,192 MiB reservation was granted at 18:56:32.
+        The cold vision call then headed the second lane. The cold-vision rule
+        only counted calls with a continuation row, so the pair check refused
+        it on every pass. A candidate that fails the capacity check is not
+        skipped, so the pooled turns queued behind it waited for 4 h, and
+        vision's reservation expired unused every hour.
+        """
+        self.os_mb = -20000  # room on the host for vision beside both engines, as on Obelisk
+        await self.engines_busy()
+        with self.journal.transaction():
+            parent = self.journal._owned(self.parent['id'], 'creative')
+            self.journal._handoff(dict(parent), 'capacity_changed', time.time())
+        self.assertEqual(self.journal._owned(self.parent['id'], 'creative')['state'], 'queued')
+        child = self.journal.submit('creative', 'vision-1', 'gpu', VISION, lifetime='execution')
+        call = self.journal.enqueue(child['id'], 'creative', 'v1', {'operation': 'chat'},
+                                    yield_grant_keys=('b-turn',))
+        behind = self.turn('producer', 'p-turn')
+        behind_call = self.journal.enqueue(behind['id'], 'producer', 'p1', {'operation': 'chat'})
+        started = set()
+        for _ in range(4):
+            item = self.dispatch()
+            if item is not None:
+                started.add(item['execution']['id'])
+            await self.refresh()
+            await self.settled()
+        self.assertIn(call['id'], started, 'the vision call never started')
+        self.assertEqual(self.journal.execution(call['id'], 'creative')['state'], 'running')
+        self.assert_peer_untouched()
+        self.assertIn(self.journal.execution(behind_call['id'], 'producer')['state'], ('queued', 'running'))
+
 
 if __name__ == '__main__':
     unittest.main()

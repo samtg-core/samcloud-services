@@ -872,6 +872,29 @@ class Arbiter:
                WHERE g.resource=? AND h.phase IN ('pending','active') AND e.state='queued'""",
             (resource,))]
 
+    def own_tool_models(self, resource):
+        """Models of queued calls that are a turn's own tool call, linked or not.
+
+        dependency_models, plus queued calls whose yield_grant_keys name a live
+        work-session turn of the same owner on this resource. A turn can be
+        handed off between creating its vision grant and enqueuing the call.
+        The parent is then no longer granted, so no continuation is written,
+        but the call is still that turn's own tool call (Obelisk, 9 Dec
+        18:56:29: the parent went capacity_changed 47 ms before the vision
+        call was enqueued). Only the cold-vision-beside rule reads this; the
+        idle-release path keeps dependency_models, because it may retire
+        workers other turns hold.
+        """
+        unlinked = [row['model'] for row in self.db.execute(
+            """SELECT DISTINCT g.model FROM executions e JOIN grants g ON g.id=e.grant_id
+               WHERE e.state='queued' AND e.yield_grant_keys!='[]' AND g.resource=?
+                 AND EXISTS (SELECT 1 FROM json_each(e.yield_grant_keys) k JOIN grants p
+                             ON p.owner=g.owner AND p.client_key=k.value
+                             WHERE p.resource=g.resource AND p.id!=g.id AND p.lifetime='work_session'
+                               AND p.release_requested=0 AND p.state IN ('queued','granted'))""",
+            (resource,))]
+        return list(dict.fromkeys([*self.dependency_models(resource), *unlinked]))
+
     def turn_held(self, resource, now=None, *, for_service=False, model=None):
         """Whether a conversation turn on this resource still holds it.
 
