@@ -661,14 +661,16 @@ class ManagerCapacitySource:
         fresh. Only a queued dependency call qualifies; any other cold model
         still waits for the stricter pair rule. The native must already be
         loaded (running or resident): a staged cold native is not in the
-        memory reading either fit was checked against.
+        memory reading either fit was checked against. A call counts if it
+        yielded its own turn, with or without a continuation row
+        (own_tool_models).
         """
         if self.last_model.get((resource, native), {}).get('reason') not in (
                 'native_worker_active', 'native_worker_resident'):
             return False
         claim = self.observed_cold_reservations.get((resource, model))
         if (claim is None or claim[1] <= time.time() or claim[0] == held[0]
-                or model not in self.runtime.queue.supervisor.journal.dependency_models(resource)):
+                or model not in self.runtime.queue.supervisor.journal.own_tool_models(resource)):
             return False
         try:
             intent = self.runtime.manager.initial_reservations.snapshot(model)
