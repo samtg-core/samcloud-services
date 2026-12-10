@@ -1,0 +1,6 @@
+## 2026-12-11 — A turn that answered keeps its place and blocks nothing
+
+- With engine slots or a parallel lane, an idle owner whose last call completed now counts as holding its call whether that call asked for tools or gave the answer. Other calls join beside it, and its own next call resumes in its place, after any held tool turn's continuation. Before, only a turn holding a tool call let others in, so a turn that answered and was never yielded blocked every engine. Nothing hands such a turn off without a clock, and Obelisk sets no idle grace (ticket 1206).
+- Why: Obelisk, 10 Dec 08:06–10:30 UTC (task 1931). hermes-obelisk's turn answered at 08:06:12 and stayed the only owner. creative's vision call, producer's call on A, and producer's and samcloud's turns on B waited 2 h 24 min until its next call, while the capacity source reported both engines and the VLM available and pumped dispatch on every publish.
+- The head-of-line rule (#258) is unchanged: beside an answered owner, a call that needs new memory still waits behind a head the capacity check refuses.
+- A shared-resource handoff's contender is dropped when the resource leaves or returns to idle. A lease released on 9 Dec had labelled every later Obelisk handoff in `metadata_events` and `/status` `queued_behind`. No scheduling decision reads it.
