@@ -71,7 +71,16 @@ class ResourceHandoff:
 
     def _save(self, phase, *, contender=None, allocations=None):
         old = self.snapshot()
-        selected = contender if contender is not None else old['contender']
+        # A contender belongs to one handoff. It is kept across that handoff's
+        # phases and dropped when the resource leaves or returns to idle, so a
+        # later handoff that names none does not report one long gone. Only
+        # telemetry and /status read it; no scheduling decision does. Task
+        # 1931: lease_ad7ffdcefbd779d5, released 9 Dec, labelled all 77
+        # Obelisk handoffs from 9 Dec 19:56 to 10 Dec 18:50 UTC.
+        if phase == 'idle' or old['phase'] == 'idle':
+            selected = contender
+        else:
+            selected = contender if contender is not None else old['contender']
         pointers = old['allocations'] if allocations is None else allocations
         now = time.time()
         with self.runtime.queue.supervisor.journal.transaction():

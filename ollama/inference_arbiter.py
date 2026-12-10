@@ -1517,10 +1517,15 @@ class Arbiter:
         policy = self.stint_policy
         executions = [owner['active_execution'] for owner in owners]
         if policy.capacity_parallel:
-            # A turn already holding a second lane can resume even if its
-            # peer finished normally and is awaiting its lifecycle signal.
-            idle_call = self._idle_completed_call if continuation is not None else self._held_tool_call
-            executions = [call or idle_call(owner) for owner, call in zip(owners, executions)]
+            # An idle owner whose last call completed counts as holding its
+            # call, whether that call asked for tools or gave the answer. A
+            # turn keeps its place until it calls again or yields (ticket
+            # 1206: no clock), so an answered turn whose seat never yields
+            # stays an owner; others still run beside it. Task 1931, Obelisk
+            # 10 Dec 08:06-10:30 UTC: hermes-obelisk's turn answered at
+            # 08:06:12 and stayed the only owner, and four calls on A, B and
+            # the VLM waited 2 h 24 min until its next call.
+            executions = [call or self._idle_completed_call(owner) for owner, call in zip(owners, executions)]
         if not all(executions):
             return False
         placeholders = ','.join('?' for _ in executions)
@@ -1648,8 +1653,10 @@ class Arbiter:
                     owners.remove(owner)
             named_pair = policy is not None and policy.parallel_enabled and not policy.capacity_parallel
             if capacity_parallel and len(owners) > 1:
-                for incumbent in owners:
-                    if self._held_tool_call(incumbent):
+                # An idle owner's own next call resumes beside the others:
+                # a held tool turn first, then a turn that answered.
+                for incumbent in sorted(owners, key=lambda owner: self._held_tool_call(owner) is None):
+                    if self._idle_completed_call(incumbent):
                         peers = [owner for owner in owners if owner['id'] != incumbent['id']]
                         if (self._parallel_candidate(peers, permitted_pair, continuation=incumbent,
                                                      permitted_model=permitted_model) is not None

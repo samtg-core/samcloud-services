@@ -391,6 +391,33 @@ class SharedResourceHandoff(unittest.IsolatedAsyncioTestCase):
         self.actor = ResourceHandoff(self.runtime)
         self.assertEqual(self.actor.snapshot()['phase'],'idle')
 
+    async def test_a_contender_ends_with_its_handoff(self):
+        # Task 1931: a released lease stayed the contender of every later
+        # Obelisk handoff, in metadata_events and /status queued_behind.
+        await self.actor.begin()
+        self.assertEqual(self.actor.snapshot()['contender'], None)
+        self.foreign['status'] = 'released'
+        mark = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM metadata_events").fetchone()[0]
+        self.running = [{'name': 'qwen'}]
+        self.models['qwen'] = SimpleNamespace(lease_id='owned')
+        self.row['status'] = 'active'
+        await self.actor.begin()
+        rows = self.db.execute("SELECT state,reason FROM metadata_events WHERE kind='service_handoff' "
+                               "AND seq>? ORDER BY seq", (mark,)).fetchall()
+        self.assertEqual((rows[0]['state'], rows[-1]['state']), ('draining', 'idle'))
+        self.assertEqual({row['reason'] for row in rows}, {None}, 'the earlier handoff\'s unity lease named again')
+
+    async def test_a_stale_saved_contender_labels_no_later_handoff(self):
+        # The row Obelisk carries: idle, naming a lease released on 9 Dec.
+        self.db.execute("INSERT OR REPLACE INTO service_handoffs VALUES('gpu','idle','lease_ad7ffdcefbd779d5','[]',0)")
+        self.db.commit()
+        self.foreign['status'] = 'released'
+        self.actor = ResourceHandoff(self.runtime)
+        await self.actor.begin()
+        rows = self.db.execute("SELECT reason FROM metadata_events WHERE kind='service_handoff'").fetchall()
+        self.assertNotIn('lease_ad7ffdcefbd779d5', [row['reason'] for row in rows])
+        self.assertEqual(self.actor.snapshot()['contender'], None)
+
 
 if __name__ == '__main__':
     unittest.main()

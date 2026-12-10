@@ -473,13 +473,16 @@ class StintJournal(unittest.TestCase):
         self.a.finish(first['id'], {'answer': 'tool call'})
         self.now += 8  # tool round, well inside the grace
         follow_up = self.a.enqueue(owner['id'], 'creative', 'two', {'operation': 'chat'})
-        self.assertIsNone(self.a.dispatch_next('gpu', **pair))  # waits behind the borrower
         other = self.a.submit('assistant', 'other', 'gpu', 'qwen')
         self.a.enqueue(other['id'], 'assistant', 'x', {'operation': 'chat'})
-        self.now += 400  # the borrower's call outlasts the grace
-        self.a.finish(long_call['id'], {'answer': 'image'})
+        # The owner's own lane is free, so its follow-up resumes beside the
+        # borrower, ahead of a later grant on its model (task 1931: an idle
+        # owner resumes after an answer as after a tool).
         item = self.a.dispatch_next('gpu', **pair)
         self.assertEqual(item['execution']['id'], follow_up['id'])
+        self.now += 400  # the borrower's call outlasts the grace
+        self.a.finish(long_call['id'], {'answer': 'image'})
+        self.assertIsNone(self.a.dispatch_next('gpu', **pair))  # the owner is running: no handoff
         self.assertEqual(self.a.get(other['id'], 'assistant')['state'], 'queued')
 
     def test_turn_hold_spans_tool_rounds_and_dependency_until_yield_or_grace(self):
