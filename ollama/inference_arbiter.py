@@ -1012,13 +1012,23 @@ class Arbiter:
             # work proceed without spending the parent's logical queue place.
             self.db.execute("UPDATE grants SET state='queued',yield_requested=0,"
                 "handoff_reason=?,updated=? WHERE id=?", (reason, now, grant['id']))
+            self._release_worker(grant['id'])  # its worker is busy: a peer may serve it (task 1931)
             return
         # The turn is over when its owner yielded it (unless the yield came from
         # a dependency call that is still outstanding: the turn waits for it),
         # when it sat idle past the grace, or when a second-lane call ended with
-        # a final answer. fair_share, head_wait and capacity_changed can fall
-        # between two calls of one turn, so they keep the worker; the turn's
-        # later yield releases it (_request_yield).
+        # a final answer. fair_share and head_wait can fall between two calls
+        # of one turn, so they keep the worker; the turn's later yield releases
+        # it (_request_yield).
+        #
+        # capacity_changed releases it too. The turn's worker was found
+        # unavailable, so keeping the pin keeps the turn on a worker it cannot
+        # use while a peer of its offering may stand idle. grants.model stays
+        # its first preference, so it returns to its cache when that worker is
+        # free, and pays a cold prefill on the peer only instead of waiting.
+        # Obelisk, 9 Dec 18:47-18:56 UTC: the producer's turn, pinned to A,
+        # was handed off capacity_changed three times while B was resident
+        # and idle (task 1931).
         turn_ended = (reason == 'idle_grace'
                       or (reason == 'explicit_yield' and not self._dependency_outstanding(grant))
                       or (reason == 'parallel_call_ended' and self._answered(grant)))
@@ -1026,7 +1036,7 @@ class Arbiter:
         self.db.execute("""UPDATE grants SET state='queued',queue_order=?,
             stint_started=NULL,idle_since=NULL,yield_requested=0,handoff_reason=?,updated=?
             WHERE id=?""", (self._next_order(), reason, now, grant['id']))
-        if turn_ended:
+        if turn_ended or reason == 'capacity_changed':
             self._release_worker(grant['id'])
 
     def _has_return_credit(self, parent_id):
