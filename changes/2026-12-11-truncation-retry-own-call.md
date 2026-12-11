@@ -1,0 +1,5 @@
+## 2026-12-11 — A truncated tool call's retry is its own durable call
+
+- The seat-side stint boundary (`HeldSource.bind_stint` in `ollama/hermes_queue_identity.py`) also covers the request's output budget (`max_tokens` / `max_completion_tokens`) when one is present. A request without one keeps the `rows:` boundary it had, so existing bindings still match.
+- Hermes re-runs a call whose tool arguments came back cut off or unrepairable with a boosted output budget, over the same rows (`agent/turn_truncation.py` `_retry_truncated_tool_call`). Each boosted retry now binds as a new call on the same grant. A restarted retry with the same budget reattaches its key, and any other change at the same rows is still refused as `CallContentChanged`.
+- Why: hermes-obelisk's call `5df44bec` (11 Dec, 04:16:18 UTC) returned a complete `terminal` call with malformed arguments. Its boosted retry was refused as `CallContentChanged`, which is terminal, and a 94-call turn ended with nothing posted (task 1931, MF7).
