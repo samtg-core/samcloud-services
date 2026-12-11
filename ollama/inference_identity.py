@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import logging
 import tempfile
 import uuid
 
@@ -139,8 +140,8 @@ class IdentityStore:
                 if column not in compaction_columns:
                     self.db.execute('ALTER TABLE compaction_binding ADD COLUMN '+column+' TEXT')
             self.db.execute('COMMIT')
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def _bind_in_transaction(self, scope, work_boundary, call_boundary, request):
@@ -168,8 +169,8 @@ class IdentityStore:
             keys = self._bind_in_transaction(scope, work_boundary, call_boundary, request)
             self.db.execute('COMMIT')
             return keys
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def _saved_compaction(self, scope, work, call, *, required_receipt=True):
@@ -231,8 +232,8 @@ class IdentityStore:
             saved = self._saved_compaction(scope,work,call,required_receipt=False) if lifetime == 'work_session' else None
             self.db.execute('COMMIT')
             return saved or CallKeys(keys.grant_key, keys.call_key, work_session=lifetime == 'work_session')
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def close(self):
@@ -297,8 +298,8 @@ class IdentityStore:
                 self._queue_yields(scope,'late-intake:'+turn_id+':'+keys.call_key,
                                    [(keys.grant_key,keys.call_key)])
             self.db.execute('COMMIT')
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def _queue_yields(self, scope, boundary, rows):
@@ -337,8 +338,8 @@ class IdentityStore:
                     self.db.execute('INSERT OR IGNORE INTO native_tool_call VALUES(?,?,?,?,?,?)',
                                     (*identity,call))
             self.db.execute('COMMIT')
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def dependency_wait(self, scope, turn_id, api_request_id, tool_call_id, *, device=None):
@@ -365,12 +366,39 @@ class IdentityStore:
                                                if not device or not parent_device or device == parent_device])
             self.db.execute('COMMIT')
             return len(rows)
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
+    def _rollback(self, error):
+        """Undo the open transaction, never hiding the error that ended it.
+
+        SQLite can end a transaction itself on some errors (an I/O error, a
+        busy lock while spilling), and a second ROLLBACK then raises "cannot
+        rollback - no transaction is active" in place of the real error. Task
+        1931: on Obelisk on 10 Dec at 08:06:13 that replaced the error in
+        finish_turn, so a turn that ended cleanly queued no yield. Its grant
+        stayed the owner until its next call, 2 h 24 min later.
+        """
+        if self.db.in_transaction:
+            self.db.execute('ROLLBACK')
+        else:
+            logging.getLogger(__name__).warning(
+                'Identity store transaction ended before rollback (%s: %s)', type(error).__name__, error)
+
     def finish_turn(self, scope, turn_id):
-        """Persist identifiers only; the native callback performs no network I/O."""
+        """Persist identifiers only; the native callback performs no network I/O.
+
+        Retried once on a database error: the yield it queues is the only
+        signal that the turn ended, and a failed attempt leaves nothing saved.
+        """
+        try:
+            return self._finish_turn(scope, turn_id)
+        except sqlite3.OperationalError as error:
+            logging.getLogger(__name__).warning('Turn end not saved, retrying once (%s)', error)
+            return self._finish_turn(scope, turn_id)
+
+    def _finish_turn(self, scope, turn_id):
         for value in (scope, turn_id):
             required(value)
         self.db.execute('BEGIN IMMEDIATE')
@@ -381,8 +409,8 @@ class IdentityStore:
             self._queue_yields(scope,turn_id,rows)
             self.db.execute('COMMIT')
             return len(rows)
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def _queue_terminal(self, scope, turn_id, grant, call):
@@ -402,8 +430,8 @@ class IdentityStore:
                     'SELECT grant_key,call_key FROM turn_call WHERE scope=? AND turn_id=?', (scope, turn_id)):
                 self._queue_terminal(scope, turn_id, grant, call)
             self.db.execute('COMMIT')
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def pending_events(self, limit=32, *, after=0):
@@ -456,8 +484,8 @@ class IdentityStore:
                 saved = value
             self.db.execute('COMMIT')
             return CallKeys(keys.grant_key, keys.call_key, tuple(json.loads(saved)))
-        except BaseException:
-            self.db.execute('ROLLBACK')
+        except BaseException as error:
+            self._rollback(error)
             raise
 
     def bind_execution(self, scope, work_boundary, call_boundary, request):
