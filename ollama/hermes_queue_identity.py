@@ -61,6 +61,22 @@ def visible_digest(message):
     return hashlib.sha256(encoded(visible).encode()).hexdigest()
 
 
+# Hermes re-runs a call whose tool arguments came back cut off or unrepairable
+# with a larger output budget, and does not append the broken response
+# (agent/turn_truncation.py _retry_truncated_tool_call). The rows are the same
+# and only the budget differs. Task 1931: on Obelisk at 04:16:26 UTC on 11 Dec
+# that retry was refused as CallContentChanged and ended a 94-call turn.
+# Each budget is its own durable call, and a restart of one reattaches it.
+OUTPUT_BUDGET_KEYS = ('max_tokens', 'max_completion_tokens')
+
+
+def output_budget_suffix(request):
+    budget = {key: request[key] for key in OUTPUT_BUDGET_KEYS if request.get(key) is not None}
+    if not budget:
+        return ''
+    return ':output-budget:' + hashlib.sha256(encoded(budget).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class HeldSource:
     scope: str
@@ -150,7 +166,7 @@ class HeldSource:
             raise ValueError('conversation stints require an owning main source')
         model = required(request.get('model'))
         work = 'conversation-stint:' + hashlib.sha256(encoded([self.purpose, model]).encode()).hexdigest()
-        boundary = self.call_boundary()
+        boundary = self.call_boundary() + output_budget_suffix(request)
         store = IdentityStore(path)
         try:
             keys = store.bind(self.scope, work, boundary, request)
