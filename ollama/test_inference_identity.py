@@ -98,5 +98,82 @@ sys.exit("second process acquired the writer lock")
             IdentityStore(link)
 
 
+class TransactionEndedBySqlite(unittest.TestCase):
+    """Task 1931: SQLite can end a transaction itself; the real error must surface.
+
+    On Obelisk on 10 Dec at 08:06:13, finish_turn's ROLLBACK raised "cannot
+    rollback - no transaction is active" in place of the error that ended the
+    transaction. The turn had ended cleanly, but no yield was queued.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = IdentityStore(Path(self.temp.name) / 'identity.sqlite')
+        self.addCleanup(self.store.close)
+        self.scope = 'profile/conversation'
+        self.keys = self.store.bind(self.scope, 'input:1', 'tail:1', {'model': 'qwen', 'messages': ['m']})
+        self.store.record_turn_call(self.scope, 'turn', self.keys)
+
+    def ended_by_sqlite(self, times=1):
+        """The next `times` yield writes fail the way an I/O error does: transaction gone, then raise."""
+        real, calls = self.store._queue_yields, []
+        def failing(*args, **kwargs):
+            calls.append(args)
+            if len(calls) <= times:
+                self.store.db.execute('ROLLBACK')
+                raise sqlite3.OperationalError('disk I/O error')
+            return real(*args, **kwargs)
+        return patch.object(self.store, '_queue_yields', side_effect=failing)
+
+    def test_finish_turn_retries_once_and_queues_the_yield(self):
+        with self.ended_by_sqlite(times=1), self.assertLogs('ollama.inference_identity', 'WARNING') as logs:
+            self.assertEqual(self.store.finish_turn(self.scope, 'turn'), 1)
+        self.assertEqual([event['grant_key'] for event in self.store.pending_events()], [self.keys.grant_key])
+        self.assertTrue(any('disk I/O error' in line for line in logs.output), logs.output)
+
+    def test_a_second_failure_raises_the_real_error_not_cannot_rollback(self):
+        with self.ended_by_sqlite(times=2), self.assertLogs('ollama.inference_identity', 'WARNING'):
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                self.store.finish_turn(self.scope, 'turn')
+        self.assertEqual(str(error.exception), 'disk I/O error')
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertEqual(self.store.pending_events(), [])
+
+    def test_every_writer_surfaces_the_error_that_ended_its_transaction(self):
+        real = self.store.db
+        class Ending:
+            """Ends the transaction with an I/O error on the first write after BEGIN."""
+            def __init__(self):
+                self.armed = False
+            def execute(self, sql, *args):
+                if sql.startswith('BEGIN'):
+                    self.armed = True
+                elif self.armed and sql.lstrip().upper().startswith(('INSERT', 'UPDATE')):
+                    self.armed = False
+                    real.execute('ROLLBACK')
+                    raise sqlite3.OperationalError('disk I/O error')
+                return real.execute(sql, *args)
+            def __getattr__(self, name):
+                return getattr(real, name)
+        self.store.db = Ending()
+        self.addCleanup(setattr, self.store, 'db', real)
+        with self.assertLogs('ollama.inference_identity', 'WARNING'):
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                self.store.record_turn_call(self.scope, 'turn-2', self.keys)
+        self.assertEqual(str(error.exception), 'disk I/O error')
+        with self.assertLogs('ollama.inference_identity', 'WARNING'):
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                self.store.confirm_terminal_turn(self.scope, 'turn')
+        self.assertEqual(str(error.exception), 'disk I/O error')
+
+    def test_an_ordinary_error_still_rolls_back_its_writes(self):
+        with patch.object(self.store, '_queue_yields', side_effect=Conflict('refused')):
+            with self.assertRaises(Conflict):
+                self.store.finish_turn(self.scope, 'turn')
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM native_turn_end WHERE turn_id=?', ('turn',)).fetchone())
+
+
 if __name__ == '__main__':
     unittest.main()
