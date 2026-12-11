@@ -9,10 +9,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import hashlib
+import logging
 from pathlib import Path
 
 from .inference_arbiter import encoded, required
-from .inference_identity import IdentityStore, LocalSourceRefused
+from .inference_identity import CallContentChanged, IdentityStore, LocalSourceRefused
 from .hermes_queue_source import CompactionSource, owner_scope
 
 
@@ -130,11 +131,32 @@ class HeldSource:
         return 'continuation:' + hashlib.sha256(encoded(
             [self.turn_id, self.api_request_id, list(self.parts)]).encode()).hexdigest()
 
+    def row_ranges(self):
+        """The bound rows as 'first-last' runs, in transcript order: ids, never content."""
+        runs = []
+        for row in self.rows:
+            if runs and row == runs[-1][1] + 1:
+                runs[-1][1] = row
+            else:
+                runs.append([row, row])
+        return ','.join(str(a) if a == b else f'{a}-{b}' for a, b in runs)
+
+    def _refused(self, error):
+        # The rows name the request this boundary was asked to carry; with the
+        # saved key from the store's own warning, both calls can be rebuilt.
+        logging.getLogger(__name__).warning(
+            'Call content changed: purpose=%s turn=%s api_request=%s rows=%d [%s] parts=%d saved_key=%s',
+            self.purpose, self.turn_id, self.api_request_id, len(self.rows), self.row_ranges(),
+            len(self.parts), error.saved_key)
+
     def bind(self, path, request):
         boundary = self.call_boundary()
         store = IdentityStore(path)
         try:
             return store.bind_execution(self.scope, self.purpose, boundary, request)
+        except CallContentChanged as error:
+            self._refused(error)
+            raise
         finally:
             store.close()
 
@@ -153,7 +175,11 @@ class HeldSource:
         boundary = self.call_boundary()
         store = IdentityStore(path)
         try:
-            keys = store.bind(self.scope, work, boundary, request)
+            try:
+                keys = store.bind(self.scope, work, boundary, request)
+            except CallContentChanged as error:
+                self._refused(error)
+                raise
             if self.turn_id:
                 keys = replace(keys, on_accepted=intake_callback(path, self.scope, self.turn_id, keys, self.api_request_id))
             return keys

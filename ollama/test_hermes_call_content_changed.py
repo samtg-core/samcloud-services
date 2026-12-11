@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from .hermes_queue_identity import HostBindings
+from .hermes_queue_identity import HeldSource, HostBindings
 from .hermes_queue_provider import _classify_local_source_error
 from .inference_arbiter import Conflict
 from .inference_identity import CallContentChanged, LocalSourceRefused
@@ -60,6 +60,37 @@ class CallContentChangedTest(unittest.TestCase):
             verdict = _classify_local_source_error(error)
         self.assertEqual(verdict['error_context']['code'], 'queue_source_unbound')
         self.assertIsNone(_classify_local_source_error(Conflict('service-side conflict')))
+
+    def test_the_refusal_names_the_boundary_its_saved_key_and_both_digests(self):
+        # Task 1931, 11 Dec 04:16:26 UTC: obelisk's refusal named no earlier call.
+        saved = self.host.main_stint_keys(BODY)
+        with self.assertLogs('ollama.inference_identity', 'WARNING') as store, \
+                self.assertLogs('ollama.hermes_queue_identity', 'WARNING') as source:
+            error = self.changed()
+        self.assertEqual(error.saved_key, saved.call_key)
+        self.assertEqual(error.work_key, saved.grant_key)
+        self.assertTrue(error.call_boundary.startswith('rows:'))
+        self.assertNotEqual(error.saved_digest, error.digest)
+        line, = store.output
+        for value in (error.call_boundary, error.saved_key, error.saved_digest, error.digest):
+            self.assertIn(value, line)
+        line, = source.output
+        self.assertIn('rows=1 [1]', line)
+        self.assertIn(saved.call_key, line)
+
+    def test_the_log_carries_identifiers_never_request_content(self):
+        secret = {**BODY, 'temperature': .5, 'messages': [{'role': 'user', 'content': 'do-not-log-me'}]}
+        with self.assertLogs(level='WARNING') as logs, self.assertRaises(CallContentChanged):
+            self.host.main_stint_keys(secret)
+        self.assertNotIn('do-not-log-me', '\n'.join(logs.output))
+
+    def test_row_ranges_keep_transcript_order_and_collapse_runs(self):
+        source = HeldSource('scope', 'main', (5, 6, 7, 9, 58222, 58223, 3))
+        self.assertEqual(source.row_ranges(), '5-7,9,58222-58223,3')
+
+    def test_a_matching_retry_logs_nothing(self):
+        with self.assertNoLogs(level='WARNING'):
+            self.host.main_stint_keys(BODY)
 
 
 if __name__ == '__main__':

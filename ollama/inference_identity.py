@@ -30,7 +30,25 @@ class CallContentChanged(Conflict, LocalSourceRefused):
     Raised before submission, and the same input refuses the same way on every
     retry, so it is a local refusal as well as a Conflict (ticket 1259: Hermes
     retried one for five minutes as a "Connection error").
+
+    It carries identifiers only, never request content: the boundary, the key
+    the boundary already holds, and both digests. Task 1931: obelisk refused a
+    call this way on 11 Dec at 04:16:26 UTC, and the store could not say which
+    earlier call held the boundary. The saved key is that call's
+    Idempotency-Key, so it names the earlier execution in the queue journal.
     """
+
+    def __init__(self, message, *, scope='', work_boundary='', work_key='', call_boundary='',
+                 saved_key='', saved_digest='', digest=''):
+        super().__init__(message)
+        self.scope, self.work_boundary, self.work_key = scope, work_boundary, work_key
+        self.call_boundary, self.saved_key = call_boundary, saved_key
+        self.saved_digest, self.digest = saved_digest, digest
+
+    def evidence(self):
+        return (f'scope={self.scope} work_boundary={self.work_boundary} work_key={self.work_key} '
+                f'call_boundary={self.call_boundary} saved_key={self.saved_key} '
+                f'saved_digest={self.saved_digest} digest={self.digest}')
 
 
 @dataclass(frozen=True)
@@ -154,7 +172,12 @@ class IdentityStore:
         row = self.db.execute('SELECT key,digest FROM call_identity WHERE work_key=? AND boundary=?',
                               (grant, call_boundary)).fetchone()
         if row and row[1] != digest:
-            raise CallContentChanged('persisted call boundary has different request content; reconcile before submitting')
+            error = CallContentChanged(
+                'persisted call boundary has different request content; reconcile before submitting',
+                scope=scope, work_boundary=work_boundary, work_key=grant, call_boundary=call_boundary,
+                saved_key=row[0], saved_digest=row[1], digest=digest)
+            logging.getLogger(__name__).warning('Call content changed at a bound boundary (%s)', error.evidence())
+            raise error
         call = row[0] if row else uuid.uuid4().hex
         if row is None:
             self.db.execute('INSERT INTO call_identity(work_key,boundary,key,digest) VALUES(?,?,?,?)',
