@@ -7,6 +7,7 @@ loop. Observe the loop's actual return, inside that owning facade.
 """
 from functools import wraps
 import logging
+import sqlite3
 
 
 def observe_turn(run, record):
@@ -22,10 +23,18 @@ def observe_turn(run, record):
                 and getattr(agent, '_current_turn_id', None) == turn
                 and not getattr(agent, '_persist_disabled', False)
                 and getattr(agent, 'provider', None) == 'samcloud-queue-stint'):
-            try:
-                record(session, turn)
-            except Exception as exc:
-                logging.getLogger(__name__).error('Queue terminal receipt failed (%s)', type(exc).__name__)
+            # Each record opens a fresh identity store. Terminal rows are unique
+            # per turn and call, including when a prior commit lost its reply.
+            for attempt in range(2):
+                try:
+                    record(session, turn)
+                    break
+                except Exception as exc:
+                    if attempt == 0 and isinstance(exc, sqlite3.OperationalError):
+                        logging.getLogger(__name__).warning('Retrying queue terminal receipt after SQLite error')
+                        continue
+                    logging.getLogger(__name__).error('Queue terminal receipt failed (%s)', type(exc).__name__)
+                    break
         return result
     return observed
 
