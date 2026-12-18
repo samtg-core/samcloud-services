@@ -211,6 +211,7 @@ class ManagerCapacitySource:
         self.paused = False
         self.last = {}
         self.last_model = {}
+        self._excess_lease = {}  # Last device budget crossing per configured model.
         self.observed_residency = {}
         self.native_leases = {}
         self.registry_views = {}
@@ -824,6 +825,25 @@ class ManagerCapacitySource:
         return (True if current.get(model) is observed and
                 observed.lease_id==lease and self.binding.ready(model) else None)
 
+    def _observe_budget(self, resource, model, lease, device, budget, coverage):
+        """Record exact comparison inputs without mistaking device use for model size."""
+        key = resource, model
+        if device > budget:
+            if self._excess_lease.get(key) == lease:
+                return
+            self._excess_lease[key] = lease
+            crossing = 'exceeded'
+        else:
+            if self._excess_lease.pop(key, None) != lease:
+                return
+            crossing = 'within'
+        try:
+            log.info('Resident budget %s resource=%s model=%s lease=%s device_mb=%d budget_mb=%d coverage_mb=%d',
+                     crossing, resource, model, lease, device, budget, coverage)
+        except Exception:
+            # A failed log sink must not invalidate a published capacity decision.
+            pass
+
     def publish(self,resource,state,reason,*,model=None):
         self.revision += 1
         names=[model] if model is not None else [name for name,target in
@@ -1301,9 +1321,11 @@ class ManagerCapacitySource:
                     # Aggregate includes foreign/OS device use: withdraw, but
                     # do not attribute the excess to a model or cancel its work.
                     publish('unavailable','device_usage_exceeds_reservation')
+                    self._observe_budget(resource, model, lease, device, device_budget, coverage['memory_mb'])
                 else:
                     self.observed_residency[resource,model] = (model,mm,lease)
                     publish('available','resident_reserved_with_headroom')
+                    self._observe_budget(resource, model, lease, device, device_budget, coverage['memory_mb'])
             except Exception:
                 if epoch == self.epoch:
                     publish('unknown','observation_unconfirmed')
