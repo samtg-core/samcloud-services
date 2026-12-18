@@ -298,6 +298,49 @@ class CapacitySource(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.binding.ready('qwen'))
         self.assertEqual(self.source.last['gpu']['reason'],'resident_reserved_with_headroom')
 
+    async def test_device_budget_logs_crossings_without_repeated_polls(self):
+        self.resident()
+        with self.assertLogs('ollama.inference_capacity_source', level='INFO') as logs:
+            for used in (100, 101, 105, 100, 80):
+                await self.source.refresh(self.physical | {'memory_device_inuse_mb': used})
+                self.assertEqual(self.runtime.capacity.permitted('gpu'), used <= 100)
+        events = [r.getMessage() for r in logs.records if 'Resident budget' in r.getMessage()]
+        self.assertEqual(len(events), 2)
+        self.assertIn('exceeded resource=gpu model=qwen lease=owned', events[0])
+        self.assertIn('device_mb=101 budget_mb=100 coverage_mb=100', events[0])
+        self.assertIn('within resource=gpu model=qwen lease=owned', events[1])
+        self.assertIn('device_mb=100 budget_mb=100', events[1])
+
+    async def test_device_budget_log_failure_preserves_capacity(self):
+        from unittest.mock import patch
+        self.resident()
+        with patch('ollama.inference_capacity_source.log.info', side_effect=OSError('sink failed')):
+            await self.source.refresh(self.physical | {'memory_device_inuse_mb':101})
+            self.assertEqual(self.source.last['gpu']['reason'], 'device_usage_exceeds_reservation')
+            await self.source.refresh(self.physical)
+            self.assertTrue(self.runtime.capacity.permitted('gpu'))
+
+    def test_device_budget_no_recovery_on_another_lease(self):
+        with self.assertLogs('ollama.inference_capacity_source', level='INFO') as logs:
+            self.source._observe_budget('gpu', 'qwen', 'first', 101, 100, 100)
+            self.source._observe_budget('gpu', 'qwen', 'second', 99, 100, 100)
+            self.source._observe_budget('gpu', 'qwen', 'second', 102, 100, 100)
+        self.assertEqual(len(logs.records), 2)
+        self.assertTrue(all('exceeded' in row.getMessage() for row in logs.records))
+
+    async def test_device_budget_logs_aggregate_not_just_model_coverage(self):
+        from .inference_arbiter import StintPolicy
+        self.runtime.settings = QueueSettings(Path(self.tmp.name)/'queue.sqlite', {'qwen':'gpu'},
+            reservation_mb={'qwen':100}, shared_queue_enabled=True, stint_policy=StintPolicy(capacity_parallel=True))
+        self.resident()
+        self.rows.extend([self.receipt | {'id':'peer','memory_mb':50},
+                          self.receipt | {'id':'foreign','service_id':'other'}])
+        self.resource['leases'] = self.rows
+        with self.assertLogs('ollama.inference_capacity_source', level='INFO') as logs:
+            await self.source.refresh(self.physical | {'memory_device_inuse_mb':151})
+        self.assertEqual(self.source.last['gpu']['reason'], 'device_usage_exceeds_reservation')
+        self.assertIn('device_mb=151 budget_mb=150 coverage_mb=100', logs.output[-1])
+
     async def test_lost_headroom_or_device_excess_withdraws_not_unloads(self):
         self.resident()
         mm = self.manager.models['qwen']
