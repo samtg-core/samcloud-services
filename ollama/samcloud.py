@@ -100,12 +100,12 @@ class SamcloudClient:
             payload['wait'] = True
         if wait_s is not None:
             payload['wait_s'] = wait_s
-        if max_total_s is not None:
-            # The ceiling, counted by the registry from granted_at (#827 P3a/#34).
-            # Sent explicitly rather than left to the registry default, because
-            # when a lease lapses the ceiling is the first thing a reader checks
-            # and it should be visible in the call that made the lease.
-            payload["max_total_s"] = max_total_s
+        # This generation of the gateway needs a finite total to validate
+        # residency and link rollovers. Request its old terms explicitly on
+        # both registry versions. A caller-specified total always takes priority.
+        if max_total_s is None:
+            max_total_s = min(21600, max(1800, ttl_seconds))
+        payload["max_total_s"] = max_total_s
         if service_id is not None:
             payload["service_id"] = service_id
         if memory_mb is not None:

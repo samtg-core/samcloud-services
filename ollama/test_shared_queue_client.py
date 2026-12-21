@@ -28,6 +28,20 @@ class SharedQueueClient(unittest.TestCase):
         self.client.request_lease('gpu', memory_mb=100)
         self.assertNotIn('wait_s', self.calls[0])
 
+    def test_existing_residency_requests_opt_into_finite_terms(self):
+        # The residency journal validates both the expiry and a positive total.
+        for ttl, total in [(120, 1800), (1800, 1800), (3600, 3600), (9000, 9000)]:
+            for exclusive in (True, False):
+                with self.subTest(ttl=ttl, exclusive=exclusive):
+                    self.client.request_lease('gpu', ttl_seconds=ttl, exclusive=exclusive,
+                                              memory_mb=None if exclusive else 42, wait=True)
+                    body = self.calls[-1]
+                    self.assertEqual(body.get('max_total_s'), total)
+                    self.assertEqual(body.get('ttl_seconds'), ttl)
+                    self.assertTrue(body['wait'])
+                    self.assertNotIn('wait_s', body)
+                    self.assertEqual(body.get('exclusive', False), exclusive)
+
     def test_shared_queue_setting_is_explicit_and_strict(self):
         from .inference_bootstrap import QueueSettings
         with tempfile.TemporaryDirectory() as folder:
@@ -83,7 +97,7 @@ class SharedQueueClient(unittest.TestCase):
                 with self.assertRaises(CapacityDeferred):
                     store.stage('qwen',**args)
                 self.assertEqual(store.snapshot('qwen')['lease_id'],'exact')
-            self.assertEqual(self.calls,[{'ttl_seconds':3600,'service_id':'service','model':'qwen',
+            self.assertEqual(self.calls,[{'ttl_seconds':3600,'max_total_s':3600,'service_id':'service','model':'qwen',
                                          'memory_mb':100,'wait':True}])
 
     def test_indefinite_setting_round_trip_and_strict_boolean(self):
