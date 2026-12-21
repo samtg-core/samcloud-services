@@ -3635,14 +3635,10 @@ class ModelManager:
     def _renew_leases(self):
         """Re-take MODEL leases to prevent expiry: ACQUIRE, then release.
 
-        WHY A SWAP AT ALL, rather than the in-place renewal the pool uses.
-        `POST /leases/<id>/renew` cannot extend past `granted_at + max_total_s`,
-        and a lease granted without an explicit ceiling gets `max(1800, ttl)` —
-        3600s for these, since `_request_lease` sends `ttl_seconds=LEASE_TTL`
-        and no `max_total_s`. So in-place renewal reaches `at_ceiling` one hour
-        after the load and stays there, and a model resident for longer than
-        that must be re-taken whatever we do. `_renew_pool_leases` renews in
-        place and must stay that way; the difference is the ceiling, not taste.
+        This gateway explicitly requests a total of 3600s for the usual
+        3600s model lease. In-place renewal cannot pass the requested
+        total, even on registries that support untimed grants. The pool
+        requests separate timing terms and renews in place.
 
         ACQUIRE BEFORE RELEASE, for the reason PR #29 established on
         `_reconcile_lease` and which applies to every path that swaps a lease
