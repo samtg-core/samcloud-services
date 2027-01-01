@@ -182,6 +182,14 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.entered, ['creative', 'assistant'])
         self.assertEqual(self.model.in_flight, 0)
 
+    async def test_openapi_lists_the_key_on_every_queued_route(self):
+        paths = server.app.openapi()['paths']
+        for route in ('/models/load','/models/unload','/v1/chat/completions','/v1/completions',
+                      '/v1/audio/transcriptions','/v1/embeddings'):
+            with self.subTest(route=route):
+                names = [(p['in'],p['name']) for p in paths[route]['post'].get('parameters',[])]
+                self.assertIn(('header','Idempotency-Key'),names)
+
     async def test_unkeyed_compat_request_cannot_create_detached_duplicate_work(self):
         request=Request({'type':'http','headers':[],
                          'state':{'caller':{'username':'creative'}}})
@@ -190,6 +198,9 @@ class GatewayLifetime(unittest.IsolatedAsyncioTestCase):
                 messages=[{'role':'user','content':'same text is not an intent key'}]),request)
         self.assertEqual(caught.exception.status_code,428)
         self.assertEqual(caught.exception.detail['code'],'idempotency_key_required')
+        self.assertEqual(caught.exception.detail['header'],'Idempotency-Key')
+        self.assertIn('request header Idempotency-Key',caught.exception.detail['message'])
+        self.assertTrue(caught.exception.detail['docs'].endswith('/skills/samcloud-agent/queue.md'))
         self.assertEqual(self.backend.entered,[])
         self.assertEqual(self.queue.supervisor.journal.db.execute(
             'SELECT COUNT(*) FROM grants').fetchone()[0],0)
