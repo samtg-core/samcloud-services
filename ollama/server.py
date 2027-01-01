@@ -487,6 +487,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# The dispatcher reads this header off the raw request, so FastAPI cannot infer
+# it. Not marked required: a box without a queue for the model ignores it.
+QUEUED_CALL = {"parameters": [{
+    "name": "Idempotency-Key", "in": "header", "required": False,
+    "schema": {"type": "string"},
+    "description": (
+        "Required when this box queues the model; without it the answer is 428 "
+        "idempotency_key_required. One value per job, reused on every retry: the "
+        "same key rejoins the same job. Hanging up does not cancel the job."
+    ),
+}]}
+
 app.add_middleware(
     SamcloudAuthMiddleware,
     verify_url=SC_VERIFY_URL,
@@ -748,6 +760,7 @@ async def service_docs():
             "POST /v1/audio/transcriptions": {
                 "description": "OpenAI-compatible speech to text",
                 "auth": True,
+                "headers": {"Idempotency-Key": "required when this box queues transcription; one stable key per job"},
                 "content_type": "multipart/form-data",
                 "form": {
                     "file": "<the audio, any format ffmpeg reads>",
@@ -1411,7 +1424,7 @@ def _pool_unavailable_503(e: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail=detail)
 
 
-@app.post("/models/load")
+@app.post("/models/load", openapi_extra=QUEUED_CALL)
 async def load_model(req: LoadRequest, http_request: Request = None):
     if inference_dispatcher is not None:
         return await inference_dispatcher.control('model_load', req, http_request)
@@ -1486,7 +1499,7 @@ async def _load_model_direct(req: LoadRequest, *, queue_owned=False):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/models/unload")
+@app.post("/models/unload", openapi_extra=QUEUED_CALL)
 async def unload_model(req: UnloadRequest, http_request: Request = None):
     if inference_dispatcher is not None:
         return await inference_dispatcher.control('model_unload', req, http_request)
@@ -2127,7 +2140,7 @@ def _ollama_finish_reason(chunk: dict, has_tool_calls: bool) -> str:
     return "tool_calls" if has_tool_calls else "stop"
 
 
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions", openapi_extra=QUEUED_CALL)
 async def chat_completions(req: ChatRequest, http_request: Request = None):
     if inference_dispatcher is not None:
         return await inference_dispatcher.compat('chat', req, http_request)
@@ -2834,7 +2847,7 @@ async def _chat_completions_direct(req: ChatRequest, http_request=None, resolved
                 return _openai_shape_vlm(data)
 
 
-@app.post("/v1/completions")
+@app.post("/v1/completions", openapi_extra=QUEUED_CALL)
 async def completions(req: CompletionRequest, http_request: Request = None):
     if inference_dispatcher is not None:
         return await inference_dispatcher.compat('completion', req, http_request)
@@ -3197,7 +3210,7 @@ async def _spool_upload(file: UploadFile) -> Path:
     return Path(tmp)
 
 
-@app.post("/v1/audio/transcriptions")
+@app.post("/v1/audio/transcriptions", openapi_extra=QUEUED_CALL)
 async def create_transcription(
     file: UploadFile = File(..., description="the audio to transcribe"),
     model: str = Form(WHISPER_DEFAULT),
@@ -3352,7 +3365,7 @@ async def create_transcription(
 # is reached — so there is nothing to re-check here, and the route deliberately
 # forwards the header verbatim.
 
-@app.post("/v1/embeddings")
+@app.post("/v1/embeddings", openapi_extra=QUEUED_CALL)
 async def embeddings(req: EmbeddingRequest, http_request: Request = None):
     """OpenAI-shaped embeddings. One vector per input, in input order."""
     file_inputs = [i for i in req.input if isinstance(i, dict) and "file_id" in i]

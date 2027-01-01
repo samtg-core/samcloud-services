@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
+from . import config
 from .inference_api import owner, build_router
 from .inference_arbiter import CapacityDeferred, Conflict
 from .inference_supervisor import BackendEnded, Supervisor
@@ -287,8 +288,13 @@ class GatewayQueue:
             # Once work outlives an HTTP waiter, assigning a fresh random key
             # on each transport retry silently duplicates compute. Native queue
             # consumers already allocate durable intent keys; do not dedupe text.
-            raise HTTPException(428,{'code':'idempotency_key_required',
-                                    'message':'Queued work requires a stable Idempotency-Key'})
+            raise HTTPException(428,{
+                'code':'idempotency_key_required',
+                'message':'Not queued: this call needs the request header Idempotency-Key. '
+                          'Choose one value per job and send the call again with it; reuse the '
+                          'same value on every retry. A query parameter or form field is not read.',
+                'header':'Idempotency-Key',
+                'docs':config.SC_BASE+'/skills/samcloud-agent/queue.md'})
         return key
 
     async def control(self, operation, req, request):
